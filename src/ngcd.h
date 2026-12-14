@@ -149,7 +149,10 @@ uint8_t  bus_read8(uint32_t a);
 void     bus_write8(uint32_t a, uint8_t v);
 uint32_t bus_read32(uint32_t a);
 void     bus_write32(uint32_t a, uint32_t v);
-void     m68k_update_irq(void);
+void     cpu_write8(uint32_t a, uint8_t v);      /* includes code invalidation */
+void     cpu_write16(uint32_t a, uint16_t v);
+uint32_t cpu_debug_pc(void);
+void     cpu_update_irq(void);
 int      ngl_irq_vector(int level);
 #define  IRQ_VBLANK 1   /* Level */
 #define  IRQ_TIMER  (ng->sys == SYS_AES ? 2 : 3)   /* cartridge: level 2 (autovector $68), CD: level 3 ($64) */
@@ -168,6 +171,7 @@ uint32_t video_color(uint16_t c);
 
 /* disc.c */
 bool   disc_open(const char *cue_or_bin);
+bool   disc_archive_is_cd(const char *zip, char *title, size_t size); /* ZIP with a CUE sheet or ISO, not a cartridge set */
 long   disc_file_size(const char *name);
 long   disc_read_file(const char *name, uint8_t *dst, long max);
 bool   disc_read_sector(uint32_t lba, uint8_t *out);
@@ -187,6 +191,10 @@ const char *cart_set_name(void);               /* MAME set name of the loaded ca
 const char *cart_settings_set(void);           /* canonical settings key for a recognized board variant, or NULL */
 const char *cart_canonical_set(const char *set); /* canonical name for a known ZIP alias */
 uint32_t cart_bank_offset(void);
+uint32_t cart_standard_bank_base(uint32_t n);
+void     cart_bank_name(uint32_t base, char *name, size_t size);
+enum { CART_MAX_MEDIA_BANKS = 72 };           /* 64 SMA and 8 standard selector values */
+size_t   cart_media_banks(uint32_t offsets[CART_MAX_MEDIA_BANKS]); /* SIZE_MAX for dynamic PVC selects */
 void     cart_set_bank(uint32_t n);
 void     cart_set_bank_base(uint32_t base);
 uint32_t cart_id(void);
@@ -194,6 +202,7 @@ void     hle_print_dips(void);
 size_t   hle_dips_text(char *buf, size_t n);
 const char *cart_title(const char *set, const char **year, const char **maker);
 bool     cart_probe(const char *path, bool *kizuna);
+bool     cart_neo_info(const char *path, char name[34], char maker[18], unsigned *year);
 /* cart_prot.c */
 bool     cart_prot_known(const char *set);
 void     cart_prot_load(const char *set, bool decrypted);
@@ -207,6 +216,8 @@ bool     cart_prot_write8(uint32_t a, uint8_t v);
 void hle_boot(void);
 bool hle_load_file(const char *name, int bank, uint32_t offset);
 void hle_frame(void);
+void hle_aot_instr_hook(unsigned int pc);
+void hle_aot_break_check(unsigned int pc);
 void hle_watchdog_kick(void);              /* the 68000 wrote $300001 */
 bool hle_watchdog_line(void);              /* once per raster line; true after a watchdog reset */
 void hle_load_cart_bios(const char *game_zip);   /* optional cartridge BIOS from the user's files */

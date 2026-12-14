@@ -34,6 +34,9 @@ struct Settings {
     bool fullscreen = false;
     bool exclusive_fullscreen = false;
     bool auto_load_state = false;
+    bool auto_check_updates = false;
+    bool auto_install_updates = false;
+    bool auto_retranslate = false; /* rebuild libraries of an older translator generation in the background */
     int text_size = 1;            /* library menu text: 0 small, 1 medium, 2 large */
     int region = 0;               /* 0 Japan, 1 USA, 2 Europe */
     bool mvs = false;             /* cartridges in arcade mode (MVS) instead of home mode (AES) */
@@ -86,6 +89,10 @@ struct PlayStats {
 };
 PlayStats load_play_stats(const std::string &name);
 void save_play_stats(const std::string &name, const PlayStats &ps);
+/* Neo Geo CD picture width (issue #45): whether the game was seen drawing in the outer 8 pixels left or
+   right, measured from its own picture and kept per game */
+bool load_picture_uses_edges(const std::string &name);
+void save_picture_uses_edges(const std::string &name);
 std::string exe_dir();
 std::string bundled_shader_dir();                       /* empty if not found */
 std::string preset_to_setting(const std::string &path);  /* bundled presets -> "bundled:<relative path>" */

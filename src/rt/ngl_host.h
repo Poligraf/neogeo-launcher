@@ -11,7 +11,11 @@
 #include <stdint.h>
 #include <neogeorecomp/cpu.h>
 
+#ifdef NGL_STATIC_CALLBACKS
+#define NGL_HOST_VERSION 4   /* 4: version 3 plus the static callback pilot (library generation 6) */
+#else
 #define NGL_HOST_VERSION 3   /* 2: exact 68000 timing (the translated code holds the cycle counts), 3: bus wait states */
+#endif
 
 typedef struct {
     int version;
@@ -32,6 +36,13 @@ typedef struct {
     void     (*set_sr)(uint16_t sr);
     void     (*exception)(int vector, uint32_t ret_pc);
     void     (*bad_dispatch)(uint32_t pc);
+#ifdef NGL_STATIC_CALLBACKS
+    uint8_t *callback_pages;
+    void     (*callback_invalidate)(uint32_t a);
+    void     (*bind_pointer)(uint32_t a, unsigned offset, uint32_t value, uint32_t writer, uint32_t source);
+    void     (*bind_skip)(uint32_t a, unsigned offset, uint32_t value, uint32_t writer);
+    void     (*bind_branch)(uint32_t a, unsigned offset, uint32_t value, uint32_t writer);
+#endif
 } ngl_host_t;
 
 typedef int (*ngl_bind_fn)(const ngl_host_t *h);            /* 0 = ok */

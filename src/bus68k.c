@@ -17,8 +17,13 @@
  *   $200000-$2FFFFF  P-ROM bank window; writing to $2FFFF0-$2FFFFF selects the bank
  *   $E00000/$FF0000  (CD upload/controller) not present */
 #include "ngcd.h"
+#ifndef NGL_AOT_ONLY_68K
 #include "m68k.h"
+#endif
 #include "recomp_rt.h"
+#ifdef NGL_STATIC_CALLBACKS
+#include <neogeorecomp/bus.h>
+#endif
 #include "savestate.h"
 #include <string.h>
 #include <stdlib.h>
@@ -30,7 +35,7 @@ static unsigned long long watch_from, watch_to = ~0ull;
 static void watch_hit(const char *k, uint32_t a, uint32_t v)
 {
     if (ng->frame >= watch_from && ng->frame <= watch_to)
-        port_log("WATCH %s %06x=%04x PC=%06x f%llu\n", k, a, v, m68k_get_reg(NULL, M68K_REG_PPC), (unsigned long long)ng->frame);
+        port_log("WATCH %s %06x=%04x PC=%06x f%llu\n", k, a, v, cpu_debug_pc(), (unsigned long long)ng->frame);
 }
 #define WATCH(k, a, v) do { if (!watch_init) { const char *e = getenv("NGL_WATCH"); watch_init = 1; if (e) watch_addr = (uint32_t)strtoul(e, NULL, 16); \
     const char *fr = getenv("NGL_WATCH_FRAMES"); if (fr) { watch_from = strtoull(fr, (char **)&fr, 10); if (*fr == '-') watch_to = strtoull(fr + 1, NULL, 10); } } \
@@ -47,6 +52,7 @@ int ngl_irq_vector(int level)
     default: return 24 + level;
     }
 }
+#ifndef NGL_AOT_ONLY_68K
 int ngl_irq_boundary_pos(void);
 int ngl_irq_wait_cycles(int pos);
 void ngl_musashi_use_cycles(int c);
@@ -56,12 +62,16 @@ int ngl_int_ack(int level)
     return ngl_irq_vector(level);
 }
 
-void m68k_update_irq(void)
+#endif
+
+void cpu_update_irq(void)
 {
+#ifndef NGL_AOT_ONLY_68K
     int lvl = 0;
     for (int i = 3; i >= 1; i--)
         if (ng->irq_pending & (1 << i)) { lvl = i; break; }
     m68k_set_irq(lvl);
+#endif
 }
 
 /* ---------- upload window $E00000 ----------------------------------- */
@@ -233,6 +243,12 @@ uint8_t bus_read8(uint32_t a)
 void bus_write8(uint32_t a, uint8_t v)
 {
     a &= 0xFFFFFF;
+#ifdef NGL_STATIC_CALLBACKS
+    if (a < 0x200000) {
+        uint32_t dest = ng->sys == SYS_AES ? cart_ram_addr(a) : a;
+        if (ngl_callback_pages[dest >> 16]) ngl_callback_invalidate(dest);
+    }
+#endif
     if (ng->sys == SYS_AES && a < 0x300000) {
         if (a >= 0x200000) { if (!cart_prot_write8(a, v)) cart_bank_write(a, v); }
         else if (a >= 0x100000) { a = cart_ram_addr(a); WATCH("w8", a, v); ng->ram[a] = v; }
@@ -301,6 +317,12 @@ uint16_t bus_read16(uint32_t a)
 void bus_write16(uint32_t a, uint16_t v)
 {
     a &= 0xFFFFFE;
+#ifdef NGL_STATIC_CALLBACKS
+    if (a < 0x200000) {
+        uint32_t dest = ng->sys == SYS_AES ? cart_ram_addr(a) : a;
+        if (ngl_callback_pages[dest >> 16]) ngl_callback_invalidate(dest);
+    }
+#endif
     if (ng->sys == SYS_AES && (a < 0x300000 || a >= 0xE00000)) {
         if (a >= 0x200000 && a < 0x300000) { if (!cart_prot_write16(a, v)) cart_bank_write(a, (uint8_t)v); }
         else if (a >= 0x100000 && a < 0x200000) { a = cart_ram_addr(a); WATCH("w16", a, v); wr16(&ng->ram[a], v); }
@@ -335,10 +357,7 @@ void bus_write16(uint32_t a, uint16_t v)
 uint32_t bus_read32(uint32_t a) { return (uint32_t)bus_read16(a) << 16 | bus_read16(a + 2); }
 void bus_write32(uint32_t a, uint32_t v) { bus_write16(a, v >> 16); bus_write16(a + 2, (uint16_t)v); }
 
-/* ---------- Musashi-Callbacks ------------------------------------------ */
-unsigned int m68k_read_memory_8(unsigned int a)  { return bus_read8(a); }
-unsigned int m68k_read_memory_16(unsigned int a) { return bus_read16(a); }
-unsigned int m68k_read_memory_32(unsigned int a) { return bus_read32(a); }
+/* ---------- CPU writes with translated-code invalidation ---------------- */
 extern int ngl_verify;
 void ngl_verify_write(uint32_t a, int size, uint32_t v);
 extern uint8_t ngl_code_page[32];
@@ -352,21 +371,32 @@ static inline uint32_t code_addr(uint32_t a)
     if (ng->sys == SYS_AES) return a < 0x100000 ? 0xFFFFFFFF : (0x100000 | (a & 0xFFFF));
     return a;
 }
-void m68k_write_memory_8(unsigned int a, unsigned int v)  {
+void cpu_write8(uint32_t a, uint8_t v)
+{
     if (ngl_verify) { ngl_verify_write(a, 1, v); if ((a & 0xFFFFFF) >= 0x200000) return; }
     uint32_t ca = code_addr(a);
     if (ca != 0xFFFFFFFF && ngl_code_page[ca >> 16]) ngl_code_write(ca);   /* code overwritten? */
-    bus_write8(a, (uint8_t)v);
+    bus_write8(a, v);
 }
-void m68k_write_memory_16(unsigned int a, unsigned int v) {
+void cpu_write16(uint32_t a, uint16_t v)
+{
     if (ngl_verify) { ngl_verify_write(a & ~1u, 2, v); if ((a & 0xFFFFFF) >= 0x200000) return; }
     uint32_t ca = code_addr(a & ~1u);
     if (ca != 0xFFFFFFFF && ngl_code_page[ca >> 16]) { ngl_code_write(ca); ngl_code_write(ca | 1); }
-    bus_write16(a, (uint16_t)v);
+    bus_write16(a, v);
 }
+
+#ifndef NGL_AOT_ONLY_68K
+/* ---------- Musashi callbacks ------------------------------------------ */
+unsigned int m68k_read_memory_8(unsigned int a)  { return bus_read8(a); }
+unsigned int m68k_read_memory_16(unsigned int a) { return bus_read16(a); }
+unsigned int m68k_read_memory_32(unsigned int a) { return bus_read32(a); }
+void m68k_write_memory_8(unsigned int a, unsigned int v) { cpu_write8(a, (uint8_t)v); }
+void m68k_write_memory_16(unsigned int a, unsigned int v) { cpu_write16(a, (uint16_t)v); }
 void m68k_write_memory_32(unsigned int a, unsigned int v) { m68k_write_memory_16(a, v >> 16); m68k_write_memory_16(a + 2, v & 0xFFFF); }
 unsigned int m68k_read_disassembler_16(unsigned int a) { return bus_read16(a); }
 unsigned int m68k_read_disassembler_32(unsigned int a) { return bus_read32(a); }
+#endif
 
 void bus_init(void)
 {

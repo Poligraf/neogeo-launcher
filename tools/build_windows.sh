@@ -34,7 +34,7 @@ mkdir -p "$(dirname "$HOST_M68KMAKE")"
 # PKG_CONFIG_LIBDIR set (e.g. to the official SDL2 MinGW package): plain pkg-config reads only that folder
 PKGCFG=""
 [ -n "${PKG_CONFIG_LIBDIR:-}" ] && PKGCFG="-DPKG_CONFIG_EXECUTABLE=$(command -v pkg-config)"
-cmake -S "$ROOT" -B "$BUILD" -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/mingw64.cmake" -DCMAKE_BUILD_TYPE=Release \
+cmake -S "$ROOT" -B "$BUILD" -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/mingw64.cmake" -DCMAKE_BUILD_TYPE=Release -DNGL_REFERENCE_CPUS=OFF \
       -DNGL_MINGW_ROOT="$MINGW" -DNGL_HOST_M68KMAKE="$HOST_M68KMAKE" $PKGCFG >/dev/null
 cmake --build "$BUILD" -j"$(nproc)" --target neogeo-launcher m68krecomp
 x86_64-w64-mingw32-strip "$BUILD/neogeo-launcher.exe" "$BUILD/m68krecomp.exe"
@@ -68,8 +68,8 @@ cp "$BUILD/neogeo-launcher.exe" "$BUILD/m68krecomp.exe" "$PKG/"
 cp "$MINGW/bin/SDL2.dll" "$PKG/"
 [ -f "$MINGW/bin/SDL3.dll" ] && cp "$MINGW/bin/SDL3.dll" "$PKG/"      # Fedora's SDL2 is sdl2-compat on SDL3
 [ -n "$LIBRA" ] && [ -f "$LIBRA" ] && cp "$LIBRA" "$PKG/librashader.dll"   # C++ runtime linked in statically
-cp "$ROOT/tools/recomp_ngcd.py" "$ROOT/tools/update_launcher.py" "$PKG/tools/"
-cp "$ROOT/src/recomp_rt.h" "$PKG/src/" && cp -r "$ROOT/src/rt" "$PKG/src/rt"
+cp "$ROOT/tools/recomp_ngcd.py" "$ROOT/tools/recomp_z80.py" "$ROOT/tools/update_launcher.py" "$PKG/tools/"
+cp "$ROOT/src/recomp_rt.h" "$ROOT/src/z80_game.h" "$PKG/src/" && cp -r "$ROOT/src/rt" "$PKG/src/rt"
 cp -r "$ROOT/third_party/neogeorecomp/include" "$PKG/third_party/neogeorecomp/include"
 cp -r "$ROOT/third_party/shaders" "$PKG/shaders"
 cp "$ROOT/third_party/fonts/PressStart2P-Regular.ttf" "$ROOT/third_party/fonts/OFL.txt" "$PKG/fonts/"
@@ -101,6 +101,7 @@ cp "$ROOT/third_party/chips/LICENSE" "$PKG/licenses/chips-LICENSE.txt"
 cp "$ROOT/third_party/ymfm/LICENSE" "$PKG/licenses/ymfm-LICENSE.txt"
 cp "$ROOT/third_party/libchdr/LICENSE.txt" "$PKG/licenses/libchdr-LICENSE.txt"
 cp "$ROOT/third_party/imgui/LICENSE.txt" "$PKG/licenses/imgui-LICENSE.txt"
+cp "$ROOT/third_party/dr_libs/LICENSE" "$PKG/licenses/dr_mp3-LICENSE.txt"
 if [ -f "$PKG/librashader.dll" ]; then
     for f in "$ROOT"/build/deps/librashader-librashader-v*/LICENSE.md; do [ -f "$f" ] && cp "$f" "$PKG/licenses/librashader-LICENSE-MPL-2.0.md"; done
     [ -f /usr/share/licenses/mingw64-winpthreads/COPYING ] && cp /usr/share/licenses/mingw64-winpthreads/COPYING "$PKG/licenses/winpthreads-COPYING.txt"

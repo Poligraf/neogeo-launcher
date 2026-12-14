@@ -13,6 +13,15 @@ endif()
 
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
+option(NGL_REFERENCE_CPUS "Developer build with CPU interpreters for differential testing" OFF)
+option(NGL_STATIC_CALLBACKS "Developer pilot for object-relative callbacks (library generation 6)" OFF)
+if(NGL_STATIC_CALLBACKS)
+  if(NGL_REFERENCE_CPUS)
+    message(FATAL_ERROR "Static callbacks require an AOT build")
+  endif()
+  add_compile_definitions(NGL_STATIC_CALLBACKS)
+endif()
+set(NGL_Z80_GAME_SOURCE "" CACHE FILEPATH "Local tests only: static Z80 table of one cartridge (tools/recomp_z80.py)")
 
 # --- Musashi: m68kops.c/h are generated from m68k_in.c -------------------
 set(MUSASHI ${CMAKE_SOURCE_DIR}/third_party/musashi)
@@ -33,12 +42,14 @@ add_custom_command(
   COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/musashi
   COMMAND ${M68KMAKE} ${CMAKE_BINARY_DIR}/musashi ${MUSASHI}/m68k_in.c
   DEPENDS ${M68KMAKE_DEP} ${MUSASHI}/m68k_in.c)
-add_library(musashi STATIC
-  ${MUSASHI}/m68kcpu.c ${MUSASHI}/m68kdasm.c ${MUSASHI}/softfloat/softfloat.c
-  ${CMAKE_BINARY_DIR}/musashi/m68kops.c ${CMAKE_SOURCE_DIR}/src/musashi_glue_ngl.c)
-target_include_directories(musashi PUBLIC ${MUSASHI} ${CMAKE_BINARY_DIR}/musashi ${CMAKE_SOURCE_DIR}/src)
-target_compile_definitions(musashi PUBLIC MUSASHI_CNF="m68kconf_ngl.h")
-target_compile_options(musashi PRIVATE -w)
+if(NGL_REFERENCE_CPUS)
+  add_library(musashi STATIC
+    ${MUSASHI}/m68kcpu.c ${MUSASHI}/m68kdasm.c ${MUSASHI}/softfloat/softfloat.c
+    ${CMAKE_BINARY_DIR}/musashi/m68kops.c ${CMAKE_SOURCE_DIR}/src/musashi_glue_ngl.c)
+  target_include_directories(musashi PUBLIC ${MUSASHI} ${CMAKE_BINARY_DIR}/musashi ${CMAKE_SOURCE_DIR}/src)
+  target_compile_definitions(musashi PUBLIC MUSASHI_CNF="m68kconf_ngl.h")
+  target_compile_options(musashi PRIVATE -w)
+endif()
 
 # --- ymfm (YM2610) --------------------------------------------------------
 set(YMFM ${CMAKE_SOURCE_DIR}/third_party/ymfm/src)
@@ -68,19 +79,40 @@ target_compile_options(imgui PRIVATE -w)
 # --- Port ------------------------------------------------------------------
 add_executable(neogeo-launcher
   src/main.c src/bus68k.c src/hle_bios.c src/video.c src/disc.c src/cart.c src/cart_prot.c src/sound.cpp
-  src/recomp_rt.c src/savestate.c src/gui.cpp src/settings.cpp src/neoui.cpp src/controls_ui.cpp src/present.cpp src/fullscreen.cpp
+  src/recomp_rt.c src/savestate.c src/gui.cpp src/datfile.cpp src/settings.cpp src/neoui.cpp src/controls_ui.cpp src/present.cpp src/fullscreen.cpp
   src/platform.c third_party/neogeorecomp/src/cpu.c)
 target_compile_definitions(neogeo-launcher PRIVATE NGL_VERSION="${NGL_VERSION}")
+# Every Z80 encoding as native code, generated from the reference core (chips z80.h).
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(NGL_Z80_GENERIC ${CMAKE_BINARY_DIR}/z80_generic.inc)
+add_custom_command(OUTPUT ${NGL_Z80_GENERIC}
+  COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_SOURCE_DIR}/tools/recomp_z80.py --generic ${NGL_Z80_GENERIC}
+  DEPENDS ${CMAKE_SOURCE_DIR}/tools/recomp_z80.py ${CMAKE_SOURCE_DIR}/third_party/chips/chips/z80.h
+  COMMENT "Generating the Z80 encodings" VERBATIM)
+set_source_files_properties(src/sound.cpp PROPERTIES OBJECT_DEPENDS ${NGL_Z80_GENERIC})
+target_sources(neogeo-launcher PRIVATE ${NGL_Z80_GENERIC})
+target_compile_definitions(neogeo-launcher PRIVATE NGL_Z80_AOT_SOURCE="${NGL_Z80_GENERIC}")
+target_sources(neogeo-launcher PRIVATE src/z80_game.c)
+if(NGL_Z80_GAME_SOURCE)
+  get_filename_component(NGL_Z80_GAME_SOURCE "${NGL_Z80_GAME_SOURCE}" ABSOLUTE)
+  set_property(SOURCE src/z80_game.c APPEND PROPERTY COMPILE_DEFINITIONS NGL_Z80_GAME_SOURCE="${NGL_Z80_GAME_SOURCE}")
+  set_property(SOURCE src/z80_game.c APPEND PROPERTY OBJECT_DEPENDS ${NGL_Z80_GAME_SOURCE})
+endif()
+if(NOT NGL_REFERENCE_CPUS)
+  target_compile_definitions(neogeo-launcher PRIVATE NGL_AOT_ONLY_68K NGL_AOT_ONLY_Z80)
+else()
+  target_link_libraries(neogeo-launcher PRIVATE musashi)
+endif()
 find_package(OpenGL REQUIRED)
-target_include_directories(neogeo-launcher PRIVATE src src/rt third_party/librashader ${CMAKE_SOURCE_DIR}/third_party/libchdr/deps/miniz-3.1.2 third_party/neogeorecomp/include ${SDL2_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/third_party/chips/chips)
+target_include_directories(neogeo-launcher PRIVATE src src/rt third_party/librashader ${CMAKE_SOURCE_DIR}/third_party/libchdr/deps/miniz-3.1.2 third_party/neogeorecomp/include third_party/dr_libs ${SDL2_INCLUDE_DIRS} ${CMAKE_SOURCE_DIR}/third_party/chips/chips)
 if(WIN32)
   # no console window; UTF-8 code page and icon from the resource file; runtime DLLs of MinGW linked in
   target_sources(neogeo-launcher PRIVATE packaging/windows/neogeo-launcher.rc)
   find_library(NGL_SDL2_IMPLIB NAMES libSDL2.dll.a REQUIRED)       # import library: SDL2.dll ships next to the .exe
-  target_link_libraries(neogeo-launcher PRIVATE musashi ymfm chdr-static miniz imgui OpenGL::GL ${NGL_SDL2_IMPLIB} winmm)
+  target_link_libraries(neogeo-launcher PRIVATE ymfm chdr-static miniz imgui OpenGL::GL ${NGL_SDL2_IMPLIB} winmm)
   target_link_options(neogeo-launcher PRIVATE -mwindows -static)   # only SDL2.dll and system DLLs stay dynamic
 else()
-  target_link_libraries(neogeo-launcher PRIVATE musashi ymfm chdr-static miniz imgui OpenGL::GL ${CMAKE_DL_LIBS} ${SDL2_LIBRARIES} m)
+  target_link_libraries(neogeo-launcher PRIVATE ymfm chdr-static miniz imgui OpenGL::GL ${CMAKE_DL_LIBS} ${SDL2_LIBRARIES} m)
 endif()
 target_compile_options(neogeo-launcher PRIVATE -Wall -Wno-unused-function)
 # Generated game libraries access runtime symbols (ng_cpu, bus_read*, ...)
@@ -90,18 +122,19 @@ set_target_properties(neogeo-launcher PROPERTIES INSTALL_RPATH "\$ORIGIN/../lib"
 
 # --- Static recompiler (68k -> C), based on neogeorecomp (MIT) ----
 set(NGR ${CMAKE_SOURCE_DIR}/third_party/neogeorecomp)
-add_library(musashi_ng STATIC
-  ${MUSASHI}/m68kcpu.c ${MUSASHI}/m68kdasm.c ${MUSASHI}/softfloat/softfloat.c
-  ${CMAKE_BINARY_DIR}/musashi/m68kops.c)
-target_include_directories(musashi_ng PUBLIC ${MUSASHI} ${CMAKE_BINARY_DIR}/musashi ${NGR}/src)
-target_compile_definitions(musashi_ng PUBLIC MUSASHI_CNF="ng_musashi_conf.h")
-target_compile_options(musashi_ng PRIVATE -w)
+# Only the timings are needed by the emitter. Never link the opcode handlers into the translator.
+set(NGL_CYCLES ${CMAKE_BINARY_DIR}/m68k_cycles.inc)
+add_custom_command(OUTPUT ${NGL_CYCLES}
+  COMMAND ${Python3_EXECUTABLE} -IB ${CMAKE_SOURCE_DIR}/tools/m68k_cycles.py
+          ${CMAKE_BINARY_DIR}/musashi/m68kops.c ${NGL_CYCLES}
+  DEPENDS ${CMAKE_SOURCE_DIR}/tools/m68k_cycles.py ${CMAKE_BINARY_DIR}/musashi/m68kops.c
+  VERBATIM)
 add_executable(m68krecomp
   ${NGR}/tools/m68krecomp/main.c ${NGR}/tools/m68krecomp/decode.c
   ${NGR}/tools/m68krecomp/emit.c ${NGR}/tools/m68krecomp/recomp.c
-  ${NGR}/src/romload.c ${NGR}/src/musashi_glue.c)
-target_include_directories(m68krecomp PRIVATE ${NGR}/include ${NGR}/src ${NGR}/tools/m68krecomp)
-target_link_libraries(m68krecomp PRIVATE musashi_ng m)
+  ${NGR}/src/romload.c ${NGL_CYCLES})
+target_include_directories(m68krecomp PRIVATE ${MUSASHI} ${CMAKE_BINARY_DIR} ${NGR}/include ${NGR}/src ${NGR}/tools/m68krecomp)
+target_link_libraries(m68krecomp PRIVATE m)
 if(WIN32)
   target_link_options(m68krecomp PRIVATE -static)
 endif()
@@ -114,8 +147,8 @@ install(TARGETS neogeo-launcher m68krecomp RUNTIME DESTINATION bin)
 set(NGL_SHARE share/neogeo-launcher)
 install(DIRECTORY third_party/shaders/ DESTINATION ${NGL_SHARE}/shaders)
 install(FILES third_party/fonts/PressStart2P-Regular.ttf third_party/fonts/OFL.txt DESTINATION ${NGL_SHARE}/fonts)
-install(PROGRAMS tools/recomp_ngcd.py tools/update_launcher.py DESTINATION ${NGL_SHARE}/tools)
-install(FILES src/recomp_rt.h DESTINATION ${NGL_SHARE}/src)
+install(PROGRAMS tools/recomp_ngcd.py tools/recomp_z80.py tools/update_launcher.py DESTINATION ${NGL_SHARE}/tools)
+install(FILES src/recomp_rt.h src/z80_game.h DESTINATION ${NGL_SHARE}/src)
 install(DIRECTORY src/rt/ DESTINATION ${NGL_SHARE}/src/rt)
 install(DIRECTORY third_party/neogeorecomp/include/ DESTINATION ${NGL_SHARE}/third_party/neogeorecomp/include)
 if(EXISTS ${CMAKE_SOURCE_DIR}/build/deps/librashader/librashader.so)

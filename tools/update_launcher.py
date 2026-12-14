@@ -134,7 +134,9 @@ def fingerprint(path):
 
 def check_target(path):
     if WINDOWS:
-        if path.name.lower() != EXE or not (path.parent / "python" / "python.exe").is_file():
+        name = path.name.lower()
+        versioned = re.fullmatch(r"neogeolauncher-[0-9]{1,6}(?:\.[0-9]{1,6}){1,2}\.exe", name)
+        if (name != EXE and not versioned) or not (path.parent / "python" / "python.exe").is_file():
             raise ValueError("This is not a portable Windows installation")
     else:
         with path.open("rb") as file:
@@ -190,6 +192,50 @@ def start_launcher(path):
     for key in ("APPIMAGE", "APPDIR", "ARGV0"):
         env.pop(key, None)
     spawn([str(path)], cwd=path.parent, env=env)
+
+
+def restart_updated_launcher(target, version):
+    name = f"NeoGeoLauncher-{version}.exe" if WINDOWS else f"NeoGeoLauncher-{version}-x86_64.AppImage"
+    destination = target.with_name(name)
+    if not WINDOWS and any(
+        os.path.lexists(str(path) + suffix)
+        for path in (target, destination) for suffix in (".home", ".config")
+    ):
+        # AppImage portable folders must keep matching the launcher filename.
+        destination = target
+    if destination == target:
+        start_launcher(target)
+        return
+    if WINDOWS:
+        # Windows locks the executable on launch. Move it first without replacing
+        # an existing destination, and restore the old name if launching fails.
+        try:
+            target.rename(destination)
+        except OSError:
+            start_launcher(target)
+            return
+        try:
+            start_launcher(destination)
+        except OSError:
+            destination.rename(target)
+            raise
+        return
+    try:
+        # A hard link reserves the new name without overwriting anything and keeps the old
+        # name available for rollback until the new launcher has started.
+        os.link(target, destination)
+    except OSError:
+        start_launcher(target)
+        return
+    try:
+        start_launcher(destination)
+    except OSError:
+        destination.unlink()
+        raise
+    try:
+        target.unlink()
+    except OSError:
+        pass  # Both names point at the updated launcher if the old name cannot be removed.
 
 
 def spawn(argv, **kwargs):
@@ -264,6 +310,9 @@ def prepare(target, current, expected, pid, status):
         files = stage / "files"
         if WINDOWS:
             entries = unpack_windows(package, files)
+            if target.name.lower() != EXE:
+                (files / EXE).rename(files / target.name)
+                entries[entries.index(Path(EXE))] = Path(target.name)
             package.unlink()
             runner = stage / "runner"
             shutil.copytree(target.parent / "python", runner)
@@ -295,14 +344,14 @@ def apply(stage):
     restart_old = False
     try:
         wait_for_launcher(plan["pid"])
-        with install_lock(target.with_name(f".{target.name}.update.lock")):
+        with install_lock(target.parent / ".ngl-update.lock"):
             if fingerprint(target) != plan["before"]:
                 raise ValueError("The installation changed while the package was downloading")
             restart_old = True
 
             def restart():
                 status.write_text(f"INSTALLED {plan['version']}\n", encoding="utf-8")
-                start_launcher(target)
+                restart_updated_launcher(target, plan["version"])
 
             replace_package(stage, target, [Path(p) for p in plan["files"]], restart)
     except (OSError, ValueError, RuntimeError) as exc:

@@ -5,7 +5,7 @@ bit-exactly against the interpreter (RAM/VRAM/Z80 hash per frame).
 
 --coverage N: coverage test with N frames of untrained random input (NGL_RANDOM_INPUT) per seed
 from --seeds, also bit-exact against the interpreter; reports the addresses that had to run in the
-interpreter and the smallest native share.
+interpreter and the smallest AOT share.
 
 Speed-ups without loss of accuracy:
   --jobs J      J games at once (NGL_MEM_GB is split between the games)
@@ -60,7 +60,7 @@ def interp_reference(disc, frames, random_seed):
     return path
 
 def compare(disc, frames, lib, random_seed=None):
-    """Interpreter (cache) and recompiled code at the same time -> (result, fallback addresses, native share)."""
+    """Interpreter (cache) and recompiled code at the same time -> (result, fallback addresses, AOT share)."""
     fd, h2 = tempfile.mkstemp(prefix='ngl_h_rec_', suffix='.txt'); os.close(fd)
     try:
         with cf.ThreadPoolExecutor(2) as ex:
@@ -78,14 +78,14 @@ def compare(disc, frames, lib, random_seed=None):
     return ('bit-exact' if ok else f'{diff} frames differ'), nfb, nat
 
 def check(disc, frames, coverage, seeds, mem_gb):
-    """Translates a game and compares it with the interpreter -> (native share, result, coverage)."""
+    """Translates a game and compares it with the interpreter -> (AOT share, result, coverage)."""
     env = dict(os.environ)
     if mem_gb: env['NGL_MEM_GB'] = f'{mem_gb:.1f}'
     r = subprocess.run([sys.executable, '-I', os.path.join(ROOT, 'tools/recomp_ngcd.py'), disc,
-                        '--frames', str(frames), '--passes', '3'], capture_output=True, text=True,
+                        '--profile-build', '--frames', str(frames), '--passes', '3'], capture_output=True, text=True,
                        timeout=3600, env=env)
     lib = [l.split('Done: ')[1] for l in r.stdout.splitlines() if l.startswith('Done: ')]
-    native = [l for l in r.stdout.splitlines() if 'cycles native' in l]
+    native = [l for l in r.stdout.splitlines() if 'cycles AOT' in l]
     nat = native[-1].split(', ')[2].split('%')[0] if native else '-'
     if not (lib and os.path.exists(lib[0])):
         return nat, 'error (translation)', '-'
@@ -97,7 +97,7 @@ def check(disc, frames, coverage, seeds, mem_gb):
         maxfb = max(c[1] for c in results)
         minnat = min((float(c[2]) for c in results if c[2] != '?'), default=0.0)
         cov = ('bit-exact' if not bad else '; '.join(bad)) + f' ({len(seeds)} seeds), ' \
-              f'max. {maxfb} fallback addresses' + ('' if minnat >= 100.0 else f', min. {minnat:.2f} % native')
+              f'max. {maxfb} fallback addresses' + ('' if minnat >= 100.0 else f', min. {minnat:.2f} % AOT')
     return nat, res, cov
 
 def main():
@@ -124,7 +124,7 @@ def main():
 
     def write_report():
         with open(a.report + '.tmp', 'w') as f:
-            f.write('| Game | Native share | Compared with interpreter | Random input (untrained) | Time |\n'
+            f.write('| Game | AOT share | Compared with interpreter | Random input (untrained) | Time |\n'
                     '|---|---|---|---|---|\n')
             for name in sorted(rows): f.write('| ' + ' | '.join(rows[name]) + ' |\n')
         os.replace(a.report + '.tmp', a.report)
@@ -141,7 +141,7 @@ def main():
         row = (name, nat, res, cov, f'{time.time() - t0:.0f}s')
         with lock:
             rows[name] = row
-            print(f'{name[:45]:45s} native {nat:>7s}%  {res}  random: {cov}  ({row[4]})', flush=True)
+            print(f'{name[:45]:45s} AOT {nat:>7s}%  {res}  random: {cov}  ({row[4]})', flush=True)
             write_report()
 
     t_all = time.time()

@@ -51,6 +51,11 @@ bool plat_pid_alive(long pid);                 /* a process with this id is runn
 #ifdef _WIN32
 bool plat_game_has_foreground(plat_proc *p);   /* transfer focus from this process if the game window is visible */
 #endif
+/* Windows focus handoff back to the library (issue #40): the library names its window for the game it starts;
+   the game, while it is still the foreground process, shows and activates that window before it closes its
+   own (to_library), or lets any process take the foreground (restart). No-ops elsewhere. */
+void plat_note_library_window(void *native_window);
+void plat_focus_before_close(bool to_library);
 /* runs argv and returns its stdout (malloc'd, NUL-terminated; stderr discarded), NULL on failure */
 char *plat_capture(const char *const *argv);
 

@@ -23,6 +23,8 @@ typedef struct {
     int      xreg;       /* index register 0-15 (8-15 = A0-A7) */
     int      xlong;      /* index is .l */
     uint32_t value;      /* immediate, absolute address, or PC-relative base */
+    uint32_t imm_at;     /* NGL: address of an immediate's extension words */
+    int      patched;    /* NGL: the program stores into this immediate; read it from program RAM */
 } ea_t;
 
 typedef enum {

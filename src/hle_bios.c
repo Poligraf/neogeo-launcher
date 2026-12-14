@@ -8,12 +8,16 @@
  * Semantics of the NGCD entries: see docs/bios-hle.md. */
 #include "ngcd.h"
 #include <stdarg.h>
+#ifndef NGL_AOT_ONLY_68K
 #include "m68k.h"
+#endif
+#include <neogeorecomp/cpu.h>
 #include "recomp_rt.h"
 #include "savestate.h"
 #include "platform.h"
 #include "miniz.h"
 void ngl_mus_set_stopped(int s);
+void ngl_mus_set_hle_sr(uint16_t sr);
 #include <string.h>
 #include <ctype.h>
 #include <stdlib.h>
@@ -86,34 +90,92 @@ static void cdda_mailbox_init(void)
 }
 
 /* ---------- helpers ------------------------------------------------------ */
-static void hle_restart(void);
-static void hle_boot_cart(bool reset_cpu);
+static void hle_restart(bool native_cpu);
+static void hle_boot_cart(bool reset_cpu, bool native_cpu);
 static uint8_t bcd(int v);
 
-static void do_rts(void)
+typedef enum { HLE_D0, HLE_D1, HLE_D2, HLE_D3, HLE_D4, HLE_D5, HLE_D6, HLE_D7,
+               HLE_A0, HLE_A1, HLE_A2, HLE_A3, HLE_A4, HLE_A5, HLE_A6, HLE_A7 } HleReg;
+
+static uint32_t cpu_reg(bool native_cpu, HleReg reg)
 {
-    uint32_t sp = m68k_get_reg(NULL, M68K_REG_A7);
-    m68k_set_reg(M68K_REG_PC, bus_read32(sp));
-    m68k_set_reg(M68K_REG_A7, sp + 4);
+#ifndef NGL_AOT_ONLY_68K
+    if (!native_cpu) return m68k_get_reg(NULL, M68K_REG_D0 + reg);
+#endif
+    return reg < HLE_A0 ? CPU.d[reg - HLE_D0] : CPU.a[reg - HLE_A0];
 }
 
-static void do_rte(void)
+static void cpu_set_reg(bool native_cpu, HleReg reg, uint32_t value)
 {
-    uint32_t sp = m68k_get_reg(NULL, M68K_REG_A7);
+#ifndef NGL_AOT_ONLY_68K
+    if (!native_cpu) { m68k_set_reg(M68K_REG_D0 + reg, value); return; }
+#endif
+    if (reg < HLE_A0) CPU.d[reg - HLE_D0] = value;
+    else CPU.a[reg - HLE_A0] = value;
+}
+
+static void cpu_set_pc(bool native_cpu, uint32_t pc)
+{
+#ifndef NGL_AOT_ONLY_68K
+    if (!native_cpu) { m68k_set_reg(M68K_REG_PC, pc); return; }
+#endif
+    CPU.pc = pc;
+    ng_pc_hi = pc & 0xFF000000u;
+}
+
+static void cpu_set_sr(bool native_cpu, uint16_t sr)
+{
+#ifndef NGL_AOT_ONLY_68K
+    if (!native_cpu) {
+        ngl_mus_set_hle_sr(sr);
+        return;
+    }
+#endif
+    /* HLE writes do not complete a guest instruction. The dispatcher checks
+       interrupts at the next boundary, just as on the interpreter path. */
+    int sr_written = ng_sr_written;
+    ng_set_sr(sr);
+    ng_sr_written = sr_written;
+}
+
+static void cpu_set_stopped(bool native_cpu, bool stopped)
+{
+#ifndef NGL_AOT_ONLY_68K
+    if (!native_cpu) { ngl_mus_set_stopped(stopped); return; }
+#endif
+    CPU.stopped = stopped;
+}
+
+static void do_rts(bool native_cpu)
+{
+    uint32_t sp = cpu_reg(native_cpu, HLE_A7);
+    cpu_set_pc(native_cpu, bus_read32(sp));
+    cpu_set_reg(native_cpu, HLE_A7, sp + 4);
+}
+
+static void do_rte(bool native_cpu)
+{
+    uint32_t sp = cpu_reg(native_cpu, HLE_A7);
     uint16_t sr = bus_read16(sp);
     uint32_t pc = bus_read32(sp + 2);
-    m68k_set_reg(M68K_REG_A7, sp + 6);
-    m68k_set_reg(M68K_REG_SR, sr);
-    m68k_set_reg(M68K_REG_PC, pc);
+    /* Pop the exception frame from the supervisor stack before restoring S. */
+    cpu_set_reg(native_cpu, HLE_A7, sp + 6);
+    cpu_set_sr(native_cpu, sr);
+    cpu_set_pc(native_cpu, pc);
 }
 
-static void call_user(uint8_t request)
+static void enter_bios_user(bool native_cpu, uint32_t pc)
+{
+    cpu_set_sr(native_cpu, 0x2700);
+    cpu_set_reg(native_cpu, HLE_A7, 0x10F300);
+    cpu_set_pc(native_cpu, pc);
+}
+
+static void call_user(uint8_t request, bool native_cpu)
 {
     RAM(BIOS_USER_REQUEST) = request;
     RAM(BIOS_SYSTEM_MODE) = 0x80;
-    m68k_set_reg(M68K_REG_A7, 0x10F300);
-    m68k_set_reg(M68K_REG_SR, 0x2700);
-    m68k_set_reg(M68K_REG_PC, 0x122);
+    enter_bios_user(native_cpu, 0x122);
 }
 
 /* ---------- loading files ------------------------------------------------- */
@@ -282,8 +344,15 @@ static void cd_ready(void)
 #define BIOS_READ_REPORTS 0x10FE84
 #define BIOS_READ_GOOD    0x10FE85
 
-static void load_file_list(uint32_t a0)
+/* screen: $C00552 (with loading screen). The CD BIOS shows its loading screen when a file of the list is
+   not in its RAM cache ($C0D99C) and, when the load ends, restores the screen it saved and turns FIX,
+   sprites and video on ($C0DC3A -> $C0DAEC -> $C0DB46). Games rely on it: Karnov's Revenge turns the
+   sprites off ($C00570, d0 = 5) before it loads a stage and only turns them on again after a pause. Without
+   a drawn loading screen there is nothing to restore; the layers are turned on as the BIOS leaves them. */
+static void layer_control(uint32_t d0);
+static void load_file_list(uint32_t a0, bool screen)
 {
+    bool from_disc = false;
     RAM(BIOS_READ_REPORTS) = 1;
     RAM(BIOS_READ_GOOD) = 1;
     for (int guard = 0; guard < 128 && bus_read8(a0); guard++) {
@@ -300,9 +369,11 @@ static void load_file_list(uint32_t a0)
         a0 = (a0 + 1) & ~1u;
         uint32_t off = bus_read32(a0);
         a0 += 4;
+        from_disc = from_disc || disc_file_size(name) >= 0;
         hle_load_file(name, bank, off);
     }
     cd_ready();
+    if (screen && from_disc) layer_control(7);
 }
 
 /* $C00546: upload a memory block. Parameters: $10FEDA type, $10FEDB bank, $10FEF4 target offset, $10FEF8
@@ -339,15 +410,16 @@ static void vram_fill(uint16_t addr, uint16_t val, int count)
 /* $C004C2: FIX layer clear. CD BIOS (neocd_z $C0923C) from $701E; cartridge BIOS (AES neo-epo $C169A0, MVS
    sp-s2 $C1835E, identical) from $7020: $FF in $7020-$74DF, $20 in $74E0-$74FF and $7000-$701F (columns 0 and
    39), leaving d0.w = $0020, d1.w = $FFFF, a0 = $3C0002. */
-static void fix_clear(void)
+static void fix_clear(bool native_cpu)
 {
     if (ng->sys == SYS_AES) {
         vram_fill(0x7020, 0x00FF, 0x4C0);
         for (int i = 0; i < 0x20; i++) bus_write16(0x3C0002, 0x0020);
         vram_fill(0x7000, 0x0020, 0x20);
-        m68k_set_reg(M68K_REG_D0, (m68k_get_reg(NULL, M68K_REG_D0) & 0xFFFF0000u) | 0x0020);
-        m68k_set_reg(M68K_REG_D1, m68k_get_reg(NULL, M68K_REG_D1) | 0xFFFF);
-        m68k_set_reg(M68K_REG_A0, 0x3C0002);
+        uint32_t d0 = cpu_reg(native_cpu, HLE_D0);
+        cpu_set_reg(native_cpu, HLE_D0, (d0 & 0xFFFF0000u) | 0x0020);
+        cpu_set_reg(native_cpu, HLE_D1, cpu_reg(native_cpu, HLE_D1) | 0xFFFF);
+        cpu_set_reg(native_cpu, HLE_A0, 0x3C0002);
         return;
     }
     vram_fill(0x701E, 0x00FF, 0x4C0);
@@ -360,7 +432,7 @@ static void fix_clear(void)
    Cartridge BIOS (AES neo-epo $C169DC, MVS sp-s2 $C1839A, identical): SCB2 $0FFF, SCB3 0, SCB4 $BE00, then
    $00FF into VRAM $0000-$003E (modulo 2); d0 = $000000FF, d1 = $0000FFFF, a0 = $3C0002.
    CD BIOS (neocd_z $C091C8): SCB2 $0FFF, SCB3 0, SCB4 $B000; d0.w = $B000, d7.w = $FFFF, a0 = $3C0002. */
-static void lsp_1st(void)
+static void lsp_1st(bool native_cpu)
 {
     vram_fill(0x8000, 0x0FFF, 0x200);
     vram_fill(0x8200, 0x0000, 0x200);
@@ -369,14 +441,16 @@ static void lsp_1st(void)
         bus_write16(0x3C0000, 0x0000);
         bus_write16(0x3C0004, 2);
         for (int i = 0; i < 0x20; i++) bus_write16(0x3C0002, 0x00FF);
-        m68k_set_reg(M68K_REG_D0, 0x000000FF);
-        m68k_set_reg(M68K_REG_D1, 0x0000FFFF);
+        cpu_set_reg(native_cpu, HLE_D0, 0xFF);
+        cpu_set_reg(native_cpu, HLE_D1, 0xFFFF);
     } else {
         vram_fill(0x8400, 0xB000, 0x200);
-        m68k_set_reg(M68K_REG_D0, (m68k_get_reg(NULL, M68K_REG_D0) & 0xFFFF0000u) | 0xB000);
-        m68k_set_reg(M68K_REG_D7, m68k_get_reg(NULL, M68K_REG_D7) | 0xFFFF);
+        uint32_t d0 = cpu_reg(native_cpu, HLE_D0);
+        uint32_t d7 = cpu_reg(native_cpu, HLE_D7);
+        cpu_set_reg(native_cpu, HLE_D0, (d0 & 0xFFFF0000u) | 0xB000);
+        cpu_set_reg(native_cpu, HLE_D7, d7 | 0xFFFF);
     }
-    m68k_set_reg(M68K_REG_A0, 0x3C0002);
+    cpu_set_reg(native_cpu, HLE_A0, 0x3C0002);
 }
 
 /* $C004CE MESS_OUT: processes the pointer list $10FF00..[$10FDBE]. Every command list consists of pairs
@@ -601,11 +675,9 @@ bool hle_watchdog_line(void)
     if (!ngl_mvs || ng->sys != SYS_AES || ++wd_lines < 8 * LINES_PER_FRAME) return false;
     wd_lines = 0;
     port_log("MVS: watchdog reset (frame %llu)\n", (unsigned long long)ng->frame);
-    /* A 68000 reset leaves D0-D7 and A0-A6 alone. Reset the live register state. */
-    if (recomp_active()) recomp_sync_to_musashi();
     mvs_save_backup();
     mvs_warm = true;
-    hle_boot_cart(true);
+    hle_boot_cart(true, recomp_active());
     return true;
 }
 
@@ -719,12 +791,12 @@ static void mvs_credit_down(void)
 
 /* calls a game routine from inside a BIOS call: it returns to ret (an HLE address), which finishes the BIOS
    call; the stack still holds the caller's return address for the final RTS */
-static void call_game(uint32_t entry, uint32_t ret)
+static void call_game(bool native_cpu, uint32_t entry, uint32_t ret)
 {
-    uint32_t sp = m68k_get_reg(NULL, M68K_REG_A7) - 4;
+    uint32_t sp = cpu_reg(native_cpu, HLE_A7) - 4;
     bus_write32(sp, ret);
-    m68k_set_reg(M68K_REG_A7, sp);
-    m68k_set_reg(M68K_REG_PC, entry);
+    cpu_set_reg(native_cpu, HLE_A7, sp);
+    cpu_set_pc(native_cpu, entry);
 }
 
 /* ---------- input (SYSTEM_IO) ----------------------------------------------- */
@@ -803,7 +875,7 @@ static void read_inputs(void)
 
 /* arcade mode, second half of SYSTEM_IO ($C11696): starts, the compulsion timer and the switch from the demo
    to the title. Returns true if it jumped to a game routine (which returns to the HLE). */
-static bool mvs_system_io_tail(void)
+static bool mvs_system_io_tail(bool native_cpu)
 {
     if (mvs_delay) { mvs_delay--; return false; }
     if (!(RAM(BIOS_SYSTEM_MODE) & 0x80)) return false;
@@ -824,7 +896,7 @@ static bool mvs_system_io_tail(void)
             if (f) {
                 if (ng->trace) port_log("HLE MVS: PLAYER_START flag=%d mode=%d credits=%02x (frame %llu)\n", f, mode,
                                         ngl_sram[SRAM_CREDITS], (unsigned long long)ng->frame);
-                call_game(GAME_PLAYER_START, HLE_RET_PLAYER_START);
+                call_game(native_cpu, GAME_PLAYER_START, HLE_RET_PLAYER_START);
                 return true;
             }
         }
@@ -833,22 +905,22 @@ static bool mvs_system_io_tail(void)
     if (mode == 1 && !mvs_forced && mvs_credits() && !RAM(BIOS_TITLE_SHOWN) && !ngl_sram[SRAM_NO_COMPULSION]) {
         if (ng->trace) port_log("HLE MVS: coin in the demo -> DEMO_END, title (frame %llu)\n", (unsigned long long)ng->frame);
         RAM(BIOS_TITLE_SHOWN) = 1;
-        call_game(GAME_DEMO_END, HLE_RET_DEMO_END);
+        call_game(native_cpu, GAME_DEMO_END, HLE_RET_DEMO_END);
         return true;
     }
     return false;
 }
 
 /* arcade mode SYSTEM_IO: COIN_SOUND for a coin first ($C129D4), then the tail */
-static bool mvs_system_io(void)
+static bool mvs_system_io(bool native_cpu)
 {
     read_inputs();
     if (!mvs_delay && RAM(BIOS_USER_MODE) && mvs_coin_sounds) {
         mvs_coin_sounds--;
-        call_game(GAME_COIN_SOUND, HLE_RET_COIN_SOUND);
+        call_game(native_cpu, GAME_COIN_SOUND, HLE_RET_COIN_SOUND);
         return true;
     }
-    return mvs_system_io_tail();
+    return mvs_system_io_tail(native_cpu);
 }
 
 static bool system_io(void)
@@ -1257,9 +1329,7 @@ bool ngl_fix_board;                       /* $3A000B/$3A001B: FIX layer from the
 
 const uint8_t *hle_board_fix(void) { return ngl_fix_board && eye_have_sfix ? eye_sfix : NULL; }
 
-static void system_return_ex(bool demo_end, bool after_eye);
-static void lsp_1st(void);
-static void fix_clear(void);
+static void system_return_ex(bool native_cpu, bool demo_end, bool after_eye);
 
 static uint16_t er16(uint32_t o) { return bus_read16(A5(o)); }
 static void ew16(uint32_t o, uint16_t v) { bus_write16(A5(o), v); }
@@ -1296,14 +1366,14 @@ static void eye_sprites(uint32_t tab, uint16_t vaddr, uint16_t attr, uint16_t *d
     }
 }
 
-static void eye_step0(void)               /* $C17F0E: set up */
+static void eye_step0(bool native_cpu)               /* $C17F0E: set up */
 {
     for (int bank = 1; bank >= 0; bank--) {
         bus_write8(bank ? 0x3A000F : 0x3A001F, 0);
         for (uint32_t a = 0x400000; a < 0x402000; a += 2) bus_write16(a, 0);
     }
-    fix_clear();
-    lsp_1st();
+    fix_clear(native_cpu);
+    lsp_1st(native_cpu);
     bus_write32(0x400002, 0x0DDD0000);
     uint16_t d2 = (uint16_t)(bus_read8(0x115) << 8);
     eye_sprites(0xC1F27E, 0x0040, 0x0F01, &d2);
@@ -1336,11 +1406,11 @@ static bool eye_region_end(void)          /* true: SYSTEM_RETURN follows */
     return true;
 }
 
-static bool eye_step(void)                /* one step of $C17EC8; true: the eye-catcher is over */
+static bool eye_step(bool native_cpu)                /* one step of $C17EC8; true: the eye-catcher is over */
 {
     uint16_t st = er16(0x9D8), c;
     switch (st) {
-    case 0: eye_step0(); break;
+    case 0: eye_step0(native_cpu); break;
     case 1:                               /* $C18012: slide in */
         c = (uint16_t)(er16(0x9DC) + 1); ew16(0x9DC, c);
         if (c == 5 && !(ngl_mvs && ngl_sram[0x46])) sound_write_cmd(2);   /* jingle of the game's M1 */
@@ -1437,14 +1507,13 @@ static bool eye_step(void)                /* one step of $C17EC8; true: the eye-
 static void eye_finish(void)
 {
     eye_active = 0;
-    if (recomp_active()) recomp_sync_to_musashi();
-    ngl_mus_set_stopped(0);
+    bool native_cpu = recomp_active();
+    cpu_set_stopped(native_cpu, false);
     /* the BIOS's SYSTEM_RETURN ($C112D2) clears the palettes, the FIX layer and the sprites */
     for (uint32_t a = 0x400000; a < 0x402000; a += 2) bus_write16(a, 0);
     eye_fix_clear20();
-    lsp_1st();
-    system_return_ex(false, true);
-    if (recomp_active()) recomp_sync_from_musashi();
+    lsp_1st(native_cpu);
+    system_return_ex(native_cpu, false, true);
 }
 
 /* once per frame (VBlank) while the eye-catcher runs: what the BIOS VBlank does (MESS_OUT, inputs and coins,
@@ -1468,11 +1537,11 @@ static void eye_frame(void)
         bus_write16(0x401FFE, bus_read16(src + 10));
         ew16(0x9E6, 0);
     }
-    if (eye_step()) { eye_finish(); return; }
+    if (eye_step(recomp_active())) { eye_finish(); return; }
     eye_push(0xC17EF0);
 }
 
-static bool eye_start(void)
+static bool eye_start(bool native_cpu)
 {
     if (!eye_bios_ok || ng->sys != SYS_AES || bus_read8(GAME_EYECATCH) != 0) return false;
     sound_write_cmd(3);
@@ -1481,10 +1550,8 @@ static bool eye_start(void)
     ng->shadow = false;                   /* $3A0001 */
     eye_active = 2;
     eye_wait = 0;
-    m68k_set_reg(M68K_REG_A7, 0x10F300);
-    m68k_set_reg(M68K_REG_SR, 0x2700);
-    m68k_set_reg(M68K_REG_PC, EYE_PARK);
-    ngl_mus_set_stopped(1);
+    enter_bios_user(native_cpu, EYE_PARK);
+    cpu_set_stopped(native_cpu, true);
     if (ng->trace) port_log("HLE: BIOS eye-catcher (frame %llu)\n", (unsigned long long)ng->frame);
     return true;
 }
@@ -1600,13 +1667,14 @@ void hle_state_tail(ngstate_t *s)
    slot whose header byte $114 is 0 ($D00058 = first such slot, $C11F5A; $C113F6, $C114AE); eye_start() runs
    it when a cartridge BIOS was found. Games with $114 = 1 show their own eye-catcher inside their demo in
    arcade mode, USER request 1 never comes there with one slot (docs/bios-hle.md "Eye-catcher"). */
-static void system_return(void) { system_return_ex(false, false); }
-
-static void system_return_ex(bool demo_end, bool after_eye)
+static void system_return_ex(bool native_cpu, bool demo_end, bool after_eye)
 {
     wr32(&ng->ram[0x10FDBE & 0x1FFFFF], 0x10FF00);   /* reset the MESS_OUT buffer */
     RAM(0x10FDC2) = 0;
     for (int i = 0; i < 8; i++) RAM(0x10FDB6 + i) = 0; /* player status */
+    /* CD BIOS SYSTEM_RETURN $C0A92C: move.w #$4000,$3C0006 (raster timer interrupt off) before the acknowledge;
+       Xeno Crisis restarts its init through USER request 2, which clears its RAM timer handler */
+    if (ng->sys == SYS_CD) video_lspc_write(0x3C0006, 0x4000);
     video_lspc_write(0x3C000C, 7);                     /* acknowledge interrupts */
     sound_write_cmd(3);                                /* Sound-Reset */
     /* home mode, like the AES BIOS (neo-epo, read with capstone): SYSTEM_RETURN goes from state 0 (after USER
@@ -1615,17 +1683,17 @@ static void system_return_ex(bool demo_end, bool after_eye)
        eye_start()), 2 = none. So it comes once, at power on. */
     if (ng->sys == SYS_AES && !ngl_mvs && RAM(BIOS_USER_REQUEST) == 0 && bus_read8(GAME_EYECATCH) == 1) {
         RAM(BIOS_USER_MODE) = 0;
-        call_user(1);
+        call_user(1, native_cpu);
         return;
     }
     /* $114 = 0: the BIOS's own eye-catcher (only with a cartridge BIOS from the user's files). Home mode: at
        power on. Arcade mode: at power on and after every title/demo (state 2 -> 1 at $C1149A with one slot),
        not after a game (state 3) or DEMO_END (state 6). */
     if (!after_eye && (ngl_mvs ? RAM(BIOS_USER_REQUEST) == 0 || (!mvs_game_started && !demo_end)
-                               : RAM(BIOS_USER_REQUEST) == 0) && eye_start())
+                               : RAM(BIOS_USER_REQUEST) == 0) && eye_start(native_cpu))
         return;
     RAM(BIOS_USER_MODE) = 1;
-    if (!ngl_mvs) { call_user(2); return; }
+    if (!ngl_mvs) { call_user(2, native_cpu); return; }
     hle_watchdog_kick();   /* $C112EA */
     mvs_save_backup();
     mvs_delay = 10;
@@ -1639,7 +1707,7 @@ static void system_return_ex(bool demo_end, bool after_eye)
             RAM(BIOS_COMP_TIMER + 1) = ngl_sram[SRAM_COMPULSION + 1];
         }
     }
-    call_user(title ? 3 : 2);
+    call_user(title ? 3 : 2, native_cpu);
 }
 
 static uint32_t pcring[64]; static unsigned pcpos; static int pctrace = -1;
@@ -1657,14 +1725,14 @@ static void break_init(void)
     if (f) { brk_from = strtoull(f, (char **)&f, 10); if (*f == '-') brk_to = strtoull(f + 1, NULL, 10); }
 }
 
-static void break_check(unsigned pc)
+static void break_check(unsigned pc, bool native_cpu)
 {
     for (int i = 0; i < nbrk; i++)
         if (brk[i] == pc && ng->frame >= brk_from && ng->frame <= brk_to) {
             port_log("BRK %06x f%llu l%d D:", pc, (unsigned long long)ng->frame, ng->vpos);
-            for (int r = M68K_REG_D0; r <= M68K_REG_D7; r++) port_log(" %08x", m68k_get_reg(NULL, r));
+            for (int r = HLE_D0; r <= HLE_D7; r++) port_log(" %08x", cpu_reg(native_cpu, r));
             port_log(" A:");
-            for (int r = M68K_REG_A0; r <= M68K_REG_A7; r++) port_log(" %08x", m68k_get_reg(NULL, r));
+            for (int r = HLE_A0; r <= HLE_A7; r++) port_log(" %08x", cpu_reg(native_cpu, r));
             port_log("\n");
             if (pctrace > 0) {
                 port_log("  before:");
@@ -1674,14 +1742,20 @@ static void break_check(unsigned pc)
         }
 }
 
-void hle_break_check(unsigned int pc) { if (nbrk) { if (nbrk < 0) break_init(); if (nbrk) break_check(pc); } }
+static void check_break(unsigned int pc, bool native_cpu)
+{
+    if (nbrk < 0) break_init();
+    if (nbrk) break_check(pc, native_cpu);
+}
 
-void hle_instr_hook(unsigned int pc)
+void hle_aot_break_check(unsigned int pc) { check_break(pc, true); }
+
+static void instr_hook(unsigned int pc, bool native_cpu)
 {
     if (pctrace) { if (pctrace < 0) pctrace = getenv("NGL_PCTRACE") != NULL; if (pctrace) pcring[pcpos++ & 63] = pc; }
     if (pctrace > 0) {   /* diagnostics: first place where the stack drops below $100000 */
         static int sp_reported;
-        uint32_t sp = m68k_get_reg(NULL, M68K_REG_A7);
+        uint32_t sp = cpu_reg(native_cpu, HLE_A7);
         if (!sp_reported && sp < 0x100000 && ng->frame > 0) {
             sp_reported = 1;
             port_log("SP WARNING: A7=%06x at PC=%06x (frame %llu)\n  before:", sp, pc, (unsigned long long)ng->frame);
@@ -1689,77 +1763,77 @@ void hle_instr_hook(unsigned int pc)
             port_log("\n");
         }
     }
-    if (nbrk) { if (nbrk < 0) break_init(); if (nbrk) break_check(pc); }
+    check_break(pc, native_cpu);
     if (pc < 0xC00000 || pc >= 0xD00000) return;
     /* the cartridge BIOS loads a5 = $10F300 in SYSTEM_IO, CREDIT_CHECK, CARD and CARD_ERROR (AES $C113AE,
        $C114AC, $C11926, $C1199A; MVS $C1167A, $C117CE, ...) and leaves it there */
     if (ng->sys == SYS_AES && (pc == 0xC0044A || pc == 0xC00450 || pc == 0xC00468 || pc == 0xC0046E))
-        m68k_set_reg(M68K_REG_A5, 0x10F300);
+        cpu_set_reg(native_cpu, HLE_A5, 0x10F300);
     switch (pc) {
     case 0xC0C760:
     case 0xC0C814: /* Optional CD BIOS loading display callbacks */
-        if (ng->sys == SYS_CD) { do_rts(); return; }
+        if (ng->sys == SYS_CD) { do_rts(native_cpu); return; }
         break;
     case 0xC00444: /* SYSTEM_RETURN: like the CD BIOS -> user mode 1, request 2 (title/demo) */
     case HLE_RET_DEMO_END: /* arcade mode: the demo ended for a coin -> title */
-        system_return_ex(pc == HLE_RET_DEMO_END, false);
+        system_return_ex(native_cpu, pc == HLE_RET_DEMO_END, false);
         return;
     case EYE_PARK:         /* the CPU waits while the BIOS eye-catcher runs (hle_frame) */
-        if (eye_active) ngl_mus_set_stopped(1);
+        if (eye_active) cpu_set_stopped(native_cpu, true);
         return;
     case 0xC0044A:
-        if (ngl_mvs) { if (!mvs_system_io()) do_rts(); return; }
-        if (system_io()) { m68k_set_reg(M68K_REG_PC, GAME_PLAYER_START); return; } /* RTS goes to the caller */
-        do_rts();
+        if (ngl_mvs) { if (!mvs_system_io(native_cpu)) do_rts(native_cpu); return; }
+        if (system_io()) { cpu_set_pc(native_cpu, GAME_PLAYER_START); return; } /* RTS goes to the caller */
+        do_rts(native_cpu);
         return;
     case HLE_RET_COIN_SOUND:   /* arcade mode: back from COIN_SOUND, rest of SYSTEM_IO */
-        if (!mvs_system_io_tail()) do_rts();
+        if (!mvs_system_io_tail(native_cpu)) do_rts(native_cpu);
         return;
     case HLE_RET_PLAYER_START: /* arcade mode: back from PLAYER_START, take the credits */
         mvs_after_player_start();
-        do_rts();
+        do_rts(native_cpu);
         return;
     case 0xC00450: /* CREDIT_CHECK: home system, always enough credits */
         if (ngl_mvs) mvs_credit_check();
-        do_rts();
+        do_rts(native_cpu);
         return;
     case 0xC0045C: /* READ_CALENDAR */
         read_calendar();
-        do_rts();
+        do_rts(native_cpu);
         return;
     case 0xC00468: /* SYS_CARD */
         RAM(BIOS_CRDRESULT) = card_command();
-        do_rts();
+        do_rts(native_cpu);
         return;
     case 0xC0046E: /* SYS_CARD_ERROR */
-        do_rts();
+        do_rts(native_cpu);
         return;
     case 0xC00552: /* load file list (with loading screen) */
     case 0xC00564: /* load file list (without loading screen) */
-        load_file_list(m68k_get_reg(NULL, M68K_REG_A0));
-        do_rts();
+        load_file_list(cpu_reg(native_cpu, HLE_A0), pc == 0xC00552);
+        do_rts(native_cpu);
         return;
-    case 0xC00546: upload_block(); do_rts(); return;
-    case 0xC00570: layer_control(m68k_get_reg(NULL, M68K_REG_D0)); do_rts(); return;
-    case 0xC004C2: fix_clear(); do_rts(); return;
-    case 0xC004C8: lsp_1st(); do_rts(); return;
-    case 0xC004CE: mess_out(); do_rts(); return;
+    case 0xC00546: upload_block(); do_rts(native_cpu); return;
+    case 0xC00570: layer_control(cpu_reg(native_cpu, HLE_D0)); do_rts(native_cpu); return;
+    case 0xC004C2: fix_clear(native_cpu); do_rts(native_cpu); return;
+    case 0xC004C8: lsp_1st(native_cpu); do_rts(native_cpu); return;
+    case 0xC004CE: mess_out(); do_rts(native_cpu); return;
     case 0xC00456: /* CREDIT_DOWN: nothing to do on a home system */
         if (ngl_mvs) mvs_credit_down();
-        do_rts(); return;
+        do_rts(native_cpu); return;
     case 0xC00474: /* SYSTEM_HOW_TO_PLAY: MVS only; the BIOS's explanation screen is not reproduced */
-        do_rts(); return;
+        do_rts(native_cpu); return;
     case 0xC0055E:
         /* Return to the CD menu: never returns on real hardware; games jump in via jmp, often after link
          * (Last Hope $C306). An rts used to run to the old A6 value and executed RAM data as code. Without a
          * CD menu the launcher restarts the game. */
         port_log("HLE: game requests return to the CD menu - restarting\n");
-        hle_restart();
+        hle_restart(native_cpu);
         return;
     case 0xC0056A: {
-        uint32_t d0 = m68k_get_reg(NULL, M68K_REG_D0);
+        uint32_t d0 = cpu_reg(native_cpu, HLE_D0);
         cdda_command((d0 >> 8) & 0x7F, (uint8_t)d0);
-        do_rts();
+        do_rts(native_cpu);
         return;
     }
     case 0xC0A518: /* VBlank handler that the CD BIOS (and some games) installs in $68 during loading phases */
@@ -1769,7 +1843,7 @@ void hle_instr_hook(unsigned int pc)
         wr32(&ng->ram[0x10F746 & 0x1FFFFF], rd32(&ng->ram[0x10F746 & 0x1FFFFF]) + 1);
         wr32(&ng->ram[0x10F770 & 0x1FFFFF], rd32(&ng->ram[0x10F770 & 0x1FFFFF]) + 1);
         video_lspc_write(0x3C000C, 4);
-        do_rte();
+        do_rte(native_cpu);
         return;
     case 0xC00438: /* BIOS VBlank (trap #0 in BIOS mode) */
         if (ng->sys == SYS_AES) {
@@ -1780,17 +1854,17 @@ void hle_instr_hook(unsigned int pc)
             hle_watchdog_kick();   /* $C1164E writes $300001 */
             if (!RAM(0x10FEE3)) { if (ngl_mvs) read_inputs(); else system_io(); RAM(0x10FE8C) = 0; }
             RAM(0x10FEE4)++;
-            do_rte();
+            do_rte(native_cpu);
             return;
         }
         video_lspc_write(0x3C000C, 4);
         system_io();
-        do_rte();
+        do_rte(native_cpu);
         return;
     default:
         if (pc < 0xC00440) {   /* exception vector: SR and PC are stacked */
             static int reported;
-            uint32_t sp = m68k_get_reg(NULL, M68K_REG_A7);
+            uint32_t sp = cpu_reg(native_cpu, HLE_A7);
             if (reported++ < 8) {
                 port_log("HLE: CPU exception via vector %06x, PC=%06x SR=%04x (frame %llu)\n", pc,
                          bus_read32(sp + 2), bus_read16(sp), (unsigned long long)ng->frame);
@@ -1800,15 +1874,35 @@ void hle_instr_hook(unsigned int pc)
                     port_log("\n");
                 }
             }
-            do_rte();
+            do_rte(native_cpu);
             return;
         }
         port_log("HLE: unhandled BIOS entry %06x (caller %06x)\n", pc,
-                 bus_read32(m68k_get_reg(NULL, M68K_REG_A7)));
-        do_rts();
+                 bus_read32(cpu_reg(native_cpu, HLE_A7)));
+        do_rts(native_cpu);
         return;
     }
 }
+
+/* Musashi calls the hook once per instruction and then executes at the (possibly changed) PC. A handler that
+   returns into another BIOS address (VBlank HLE $C00438 interrupting a game's `jsr $C0056A`: rte to
+   $C0056A) must run that HLE as well, as the translated code's loop does; otherwise Musashi executed the
+   instruction there from the BIOS data (Treasure of the Caribbean CD, frame 2,182 with random input seed 2:
+   the CDDA command was lost and the reference drifted by 12 cycles). */
+void hle_instr_hook(unsigned int pc)
+{
+    for (int k = 0; k < 16; k++) {
+        instr_hook(pc, false);
+#ifndef NGL_AOT_ONLY_68K
+        unsigned int next = m68k_get_reg(NULL, M68K_REG_PC) & 0xFFFFFF;
+        if (next == (pc & 0xFFFFFF) || next < 0xC00000 || next >= 0xD00000) return;
+        pc = next;
+#else
+        return;
+#endif
+    }
+}
+void hle_aot_instr_hook(unsigned int pc) { instr_hook(pc, true); }
 
 /* ---------- BIOS data tables ------------------------------------------------
  * The game reads four tables directly from the BIOS ROM:
@@ -1899,19 +1993,19 @@ void hle_bios_set_header(void)
  * $C0FAEE; read with REA/Rizin from neocd_z.rom): SCB1 $0000-$5FFF = 0, SCB2 = $0FFF (full size), SCB3 = 0,
  * SCB4 = $B000. Last Resort never sets SCB2 itself for its intro/explanation sprites; with shrink 0 they
  * appeared as narrow vertical stripes. */
-static void bios_clear_sprites(void)
+static void bios_clear_sprites(bool native_cpu)
 {
     vram_fill(0x0000, 0x0000, 0x6000);
-    lsp_1st();
+    lsp_1st(native_cpu);
 }
 
 /* Reload and start the game as after power-on (without a CPU reset pulse, so that it can also be called from
  * within a running interpreter/recompiled section). */
-static void hle_restart(void)
+static void hle_restart(bool native_cpu)
 {
-    if (ng->sys == SYS_AES) { hle_boot_cart(false); return; }
+    if (ng->sys == SYS_AES) { hle_boot_cart(false, native_cpu); return; }
     memset(ng->ram, 0, sizeof ng->ram);
-    bios_clear_sprites();
+    bios_clear_sprites(native_cpu);
     if (!load_ipl()) port_log("HLE: IPL.TXT missing\n");
     RAM(BIOS_MVS_FLAG) = 0;
     RAM(BIOS_COUNTRY) = (uint8_t)ng->region;
@@ -1922,7 +2016,7 @@ static void hle_restart(void)
     cd_init_low_level();
     ng->z80_reset = false;
     sound_reset_z80();
-    call_user(0);
+    call_user(0, native_cpu);
 }
 
 static void ftc1b_controller_setup(void)
@@ -1941,10 +2035,10 @@ static void ftc1b_controller_setup(void)
 
 /* Cartridge in home mode: no IPL/CD; the P-ROM is already in ram[0..0xFFFFF] (cart_load). Like the AES BIOS:
  * clear work RAM, preset sprites, the Z80 starts from the M1 ROM, USER request 0. */
-static void hle_boot_cart(bool reset_cpu)
+static void hle_boot_cart(bool reset_cpu, bool native_cpu)
 {
     memset(ng->ram + 0x100000, 0, 0x100000);
-    bios_clear_sprites();
+    bios_clear_sprites(native_cpu);
     cart_set_bank(0);
     cart_prot_reset();
     RAM(BIOS_MVS_FLAG) = ngl_mvs ? 1 : 0;      /* home system (AES) or arcade board (MVS) */
@@ -1954,7 +2048,12 @@ static void hle_boot_cart(bool reset_cpu)
     read_calendar();
     ng->z80_reset = false;
     sound_reset_z80();
-    if (reset_cpu) m68k_pulse_reset();
+    if (reset_cpu) {
+        if (native_cpu) recomp_reset_68k();
+#ifndef NGL_AOT_ONLY_68K
+        else m68k_pulse_reset();
+#endif
+    }
     if (ngl_mvs) {
         /* MVS: a slot whose backup data exists starts with it in the demo; a fresh one gets USER request 0
            first (BIOS states 0 and 2) */
@@ -1967,19 +2066,20 @@ static void hle_boot_cart(bool reset_cpu)
             if (ng->trace) port_log("MVS: backup data restored\n");
             RAM(BIOS_USER_MODE) = 1;
             mvs_delay = 10;
-            call_user(2);
+            call_user(2, native_cpu);
             return;
         }
         RAM(BIOS_USER_MODE) = 0;
     }
-    call_user(0);
+    call_user(0, native_cpu);
 }
 
 void hle_boot(void)
 {
-    if (ng->sys == SYS_AES) { hle_boot_cart(true); return; }
+    bool native_cpu = recomp_active();
+    if (ng->sys == SYS_AES) { hle_boot_cart(true, native_cpu); return; }
     memset(ng->ram, 0, sizeof ng->ram);
-    bios_clear_sprites();
+    bios_clear_sprites(native_cpu);
     if (!load_ipl()) port_log("HLE: IPL.TXT missing\n");
     RAM(BIOS_MVS_FLAG) = 0;     /* home system */
     RAM(BIOS_COUNTRY) = (uint8_t)ng->region;   /* 0 Japan, 1 USA, 2 Europe */
@@ -1990,8 +2090,11 @@ void hle_boot(void)
     cd_init_low_level();
     ng->z80_reset = false;
     sound_reset_z80();
-    m68k_pulse_reset();
-    call_user(0);
+    if (native_cpu) recomp_reset_68k();
+#ifndef NGL_AOT_ONLY_68K
+    else m68k_pulse_reset();
+#endif
+    call_user(0, native_cpu);
 }
 
 /* save states: HLE state that lives outside the 68k RAM */

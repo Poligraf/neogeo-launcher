@@ -49,7 +49,7 @@ static int ea_decode(cursor_t *c, int mode, int reg, int size, ea_t *ea) {
     default:
         switch (reg) {
         case 0: ea->mode = EA_ABS; ea->value = (uint32_t)(int32_t)(int16_t)next16(c); return 1;
-        case 1: ea->mode = EA_ABS; ea->value = next32(c); return 1;
+        case 1: ea->mode = EA_ABS; ea->imm_at = c->pc; ea->value = next32(c); return 1;   /* NGL: imm_at for patched targets */
         case 2: {
             uint32_t base = c->pc;
             ea->mode = EA_PCD16;
@@ -67,6 +67,7 @@ static int ea_decode(cursor_t *c, int mode, int reg, int size, ea_t *ea) {
         }
         case 4:
             ea->mode = EA_IMM;
+            ea->imm_at = c->pc;
             if (size == 1) ea->value = next16(c) & 0xFF;
             else if (size == 2) ea->value = next16(c);
             else ea->value = next32(c);

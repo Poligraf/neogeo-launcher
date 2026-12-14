@@ -22,7 +22,7 @@ TOOL="${APPIMAGETOOL:-$(command -v appimagetool || true)}"
 "$ROOT/tools/build_librashader.sh" >/dev/null
 
 rm -rf "$BUILD" "$APPDIR"
-cmake -S "$ROOT" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr >/dev/null
+cmake -S "$ROOT" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DNGL_REFERENCE_CPUS=OFF -DCMAKE_INSTALL_PREFIX=/usr >/dev/null
 cmake --build "$BUILD" -j"$(nproc)" --target neogeo-launcher m68krecomp
 DESTDIR="$APPDIR" cmake --install "$BUILD" >/dev/null
 strip --strip-unneeded "$APPDIR/usr/bin/m68krecomp"
@@ -56,6 +56,7 @@ notice chips-LICENSE "$ROOT/third_party/chips/LICENSE"
 notice ymfm-LICENSE "$ROOT/third_party/ymfm/LICENSE"
 notice libchdr-LICENSE.txt "$ROOT/third_party/libchdr/LICENSE.txt"
 notice imgui-LICENSE.txt "$ROOT/third_party/imgui/LICENSE.txt"
+notice dr_mp3-LICENSE "$ROOT/third_party/dr_libs/LICENSE"
 notice librashader-LICENSE.md "$ROOT"/build/deps/librashader-librashader-v*/LICENSE.md
 for f in "$ROOT"/third_party/libchdr/deps/*/LICENSE*; do [ -f "$f" ] && cp "$f" "$DOC/libchdr-$(basename "$(dirname "$f")")-$(basename "$f")"; done
 for n in SDL2 sdl2-compat SDL3; do

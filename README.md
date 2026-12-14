@@ -1,7 +1,8 @@
 # Neo Geo Launcher
 
-Play Neo Geo cartridge and CD games on Linux and Windows. The launcher recompiles each game's 68000 code
-so it runs natively on your CPU, while the video and sound chips are emulated.
+Play Neo Geo cartridge and CD games on Linux and Windows. The launcher translates each game's 68000 main
+program and Z80 sound program to C and compiles them for your CPU. The hardware around them is still emulated:
+the video and sound chips and the timing. The BIOS is replaced by the launcher's own code.
 
 You bring your own cartridge sets and disc images. No game data or BIOS files are included, and everything
 the launcher builds stays on your computer.
@@ -23,7 +24,7 @@ If you want to support the project, you can buy me a döner:
 | System | Formats | Notes |
 |---|---|---|
 | **AES / MVS** | MAME/FBNeo ZIP sets and `.neo` files | [Home or arcade mode](#home-and-arcade-mode) |
-| **Neo Geo CD** | CHD and CUE/BIN disc images | CD audio and memory card |
+| **Neo Geo CD** | CHD, CUE (BIN, ISO, MP3, WAV) and ISO images, also packed in a ZIP | CD audio and memory card |
 
 - A library you can use with a gamepad, with filters and play time per game.
 - Key and button mapping for all games or for individual games.
@@ -32,15 +33,23 @@ If you want to support the project, you can buy me a döner:
 - Borderless or exclusive fullscreen. On VRR displays games can run at their original refresh rate
   (59.60 Hz at home, 59.19 Hz in the arcade), otherwise at 60 Hz with vsync.
 - Region, soft DIPs and CPU speed per game.
-- Updates from inside the launcher.
+- Updates from inside the launcher, optionally checked automatically at startup.
+- Game titles from a DAT file in the ROM folder.
 
-### What's new in 0.18
+### What's new in 0.19
 
-- Fixed a black screen when starting a Neo Geo CD game.
-- Starting a game with a controller on Windows keeps the focus in the game.
-- Exclusive fullscreen for the library and games.
-- Option to load the latest save state when a game starts.
-- Less GPU use while the library is idle.
+- Games run without a CPU interpreter. Translations from earlier versions have to be rebuilt once,
+  see [Why games are translated again](#why-games-are-translated-again-in-019).
+- Neo Geo CD games as CUE sheets with ISO, BIN, MP3 or WAV files, single ISO images and ZIPs.
+- Auto picture width for Neo Geo CD games.
+- Game titles can come from a DAT file in the ROM folder.
+- Optional automatic update checks and installation.
+- On Windows the library returns to the foreground when a game ends.
+- Fixed garbled text with some encrypted .neo files.
+- When a game allows interrupts again, a waiting interrupt now starts one instruction later. A game whose
+  interrupts follow each other very closely no longer stays black, as it did here and in other emulators.
+  Timing in some other games shifts by a few CPU cycles. If a game behaves differently than before, please
+  open an issue.
 
 All earlier changes are in the [changelog](CHANGELOG.md).
 
@@ -49,16 +58,29 @@ All earlier changes are in the [changelog](CHANGELOG.md).
 
 ### How a game becomes native
 
-The first time you start a game, you can already play it while the launcher translates its 68000 code to C
-and compiles it in the background. From then on the compiled code is used. If a game reaches a routine
-the translation doesn't cover yet, it runs in the interpreter, and the launcher can add that routine to the
-compiled version after you quit.
+Before you play a game for the first time, the launcher translates its 68000 main program and its Z80
+sound program to C and compiles both for your CPU. This takes a few minutes per game. Press *Play* and the
+game starts as soon as its translation is ready, or prepare everything in advance with *Translate all
+games* in the main menu. A failed translation shows its reason under *Game Options → Error*.
 
-The goal is a complete static recompilation: every game running entirely from compiled code, without an
-interpreter. Each release covers more code ahead of time and relies less on the interpreter.
+From then on the game's code runs only as compiled code, without a CPU interpreter. Everything is found
+and translated from your game files before you play. If a game reaches code the translation missed, it
+stops, returns to the library and logs the address. Please report such cases. A few games write tiny jump
+stubs into RAM while they run; these few instructions are carried out directly.
 
-To prepare everything in advance, choose *Translate all games* in the main menu, or *Translate now* for a
-single game. If a translation fails, the game still plays, and *Game Options → Error* shows why.
+This only concerns the game's program code. The console hardware stays emulated, as in any emulator.
+
+#### Why games are translated again in 0.19
+
+Up to 0.18 the launcher contained CPU interpreters. The Z80 sound program always ran in one, and when a
+game reached 68000 code the translation had missed, the interpreter ran that part. Version 0.19 removes
+both interpreters to come closer to a complete static recompilation, where all game code is compiled
+before playing. Translations made by earlier versions relied on the interpreter and do not contain the
+sound program, so every game needs a new translation once.
+
+The launcher does not start these translations on its own. Games with an old translation show *Outdated*
+in the library. Press *Play* to translate and start a game, choose *Translate all games*, or turn on
+*Settings → Auto-retranslate old games* to rebuild them in the background.
 
 The original hardware's timing is kept, including its slowdown in busy scenes. If you'd rather play without
 it, raise *CPU speed* in the game's settings.
@@ -117,11 +139,12 @@ translating a game again faster.
 ### SteamOS and Steam Deck
 
 SteamOS ships without the C library headers, so translating fails with `stdint.h: No such file or
-directory` until you install them. In Desktop Mode, open Konsole and run:
+directory` until you install them. The C library is already installed, so it has to be reinstalled to bring
+its headers back. In Desktop Mode, open Konsole and run:
 
 ```sh
 sudo steamos-readonly disable
-sudo pacman -S --needed gcc glibc linux-api-headers
+sudo pacman -S gcc glibc linux-api-headers
 sudo steamos-readonly enable
 ```
 
@@ -172,10 +195,11 @@ project is not affiliated with or endorsed by SNK.
 Third-party components keep their own licences:
 
 - [neogeorecomp](https://github.com/sp00nznet/neogeorecomp) (68000 to C translator, adapted): MIT
-- [Musashi](https://github.com/kstenerud/Musashi) (68000 interpreter): MIT
-- [chips](https://github.com/floooh/chips) (Z80): zlib
+- [Musashi](https://github.com/kstenerud/Musashi) (68000 instruction timings): MIT
+- [chips](https://github.com/floooh/chips) (Z80 instruction model): zlib
 - [ymfm](https://github.com/aaronsgiles/ymfm) (YM2610): BSD-3-Clause
 - [libchdr](https://github.com/rtissera/libchdr) (CHD reader): BSD-3-Clause
+- [dr_mp3](https://github.com/mackron/dr_libs) (MP3 audio tracks): public domain or MIT No Attribution
 - [miniz](https://github.com/richgel999/miniz) (ZIP reader, shipped with libchdr): MIT
 - [Dear ImGui](https://github.com/ocornut/imgui): MIT
 - [librashader](https://github.com/SnowflakePowered/librashader) (loaded at run time): MPL-2.0

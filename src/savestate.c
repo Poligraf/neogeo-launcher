@@ -1,7 +1,9 @@
 /* Save states - see savestate.h. File: header + miniz-compressed stream of all module states. */
 #include "savestate.h"
 #include "ngcd.h"
+#ifndef NGL_AOT_ONLY_68K
 #include "m68k.h"
+#endif
 #include "miniz.h"
 #include "recomp_rt.h"
 #include "platform.h"
@@ -18,11 +20,12 @@
 #define STATE_ARCADE  0x100u   /* added to the version: saved in arcade mode (its layout has the MVS part) */
 
 void ngl_mus_restore_context(const void *src);
+void ngl_mus_reset_bridge(void);
 
 struct ngstate {
     uint8_t *buf;
     size_t pos, cap;
-    bool saving, err;
+    bool saving, err, has_interpreter_context, unsupported_mode;
     uint8_t native;              /* the state was saved with translated code active */
 };
 
@@ -31,8 +34,10 @@ struct ngstate {
    ngl_int_carry. A state from the other mode is converted, so it can be loaded either way. */
 static void adopt_run_mode(const ngstate_t *s)
 {
-    extern int ngl_int_carry;
     recomp_state_loaded();
+#ifndef NGL_AOT_ONLY_68K
+    extern int ngl_int_carry;
+    if (!s->has_interpreter_context) ngl_mus_reset_bridge();
     if (recomp_active() && !s->native) {
         recomp_sync_from_musashi();
         recomp_set_overshoot(ngl_int_carry);
@@ -40,7 +45,8 @@ static void adopt_run_mode(const ngstate_t *s)
         recomp_sync_to_musashi();
         ngl_int_carry = recomp_overshoot();
     }
-    m68k_update_irq();
+#endif
+    cpu_update_irq();
 }
 
 typedef struct {
@@ -122,9 +128,18 @@ static void machine_state(ngstate_t *s)
 {
     st_check(s, (uint32_t)sizeof(NGCD));
     st_check(s, (uint32_t)sizeof(ng_cpu_t));
-    st_check(s, m68k_context_size());
+    uint32_t context_bytes = 0;
+#ifndef NGL_AOT_ONLY_68K
+    const uint32_t context_size = m68k_context_size();
+    if (s->saving) context_bytes = context_size;
+#endif
+    st_io(s, &context_bytes, sizeof context_bytes);
     st_check(s, (uint32_t)s_framebuf_bytes);
     if (s->err) return;
+#ifndef NGL_AOT_ONLY_68K
+    if (context_bytes && context_bytes != context_size) { st_fail(s); return; }
+#endif
+    s->has_interpreter_context = context_bytes != 0;
 
     /* NGCD: memory, video, interrupts, sound latches, CD-DA. ROM pointers and data (incl. a cartridge's S-ROM),
        the BIOS data, the memory card
@@ -167,19 +182,33 @@ static void machine_state(ngstate_t *s)
     ST_IO(s, ng_cpu);
     ST_IO(s, ng_cycles);
     ST_IO(s, ng_pc_hi);
-    {
-        unsigned n = m68k_context_size();
-        uint8_t *ctx = malloc(n);
+    if (context_bytes) {
+#ifdef NGL_AOT_ONLY_68K
+        /* A legacy AOT snapshot already has the authoritative CPU registers.
+           Its interpreter context is an opaque, length-delimited record. */
+        if (s->err || context_bytes > s->cap - s->pos) { st_fail(s); return; }
+        s->pos += context_bytes;
+#else
+        uint8_t *ctx = malloc(context_bytes);
         if (!ctx) { s->err = true; return; }
         if (s->saving) m68k_get_context(ctx);
-        st_io(s, ctx, n);
+        st_io(s, ctx, context_bytes);
         if (!s->saving && !s->err) ngl_mus_restore_context(ctx);
         free(ctx);
+#endif
     }
     { extern int ngl_int_carry; ST_IO(s, ngl_int_carry); }
     /* which register set was authoritative: the translated code's (ng_cpu) or the interpreter's */
     s->native = recomp_active();
     ST_IO(s, s->native);
+#ifdef NGL_AOT_ONLY_68K
+    if (!s->err && !s->native && s->has_interpreter_context) {
+        s->unsupported_mode = true;
+        st_fail(s);
+        return;
+    }
+#endif
+    if (s->native > 1 || (!s->native && !s->has_interpreter_context)) { st_fail(s); return; }
     st_io(s, s_framebuf, s_framebuf_bytes);
 
     main_state(s);
@@ -190,6 +219,14 @@ static void machine_state(ngstate_t *s)
     hle_state_tail(s);   /* optional tail (0.15): BIOS eye-catcher */
     sound_state_tail(s); /* optional tail (0.16): Z80 NMI gate */
     if (ng->sys == SYS_CD) cd_dma_state_tail(s);
+#ifdef NGL_STATIC_CALLBACKS
+    /* Leave the existing optional Z80 record untouched on legacy saves. */
+    uint32_t next_tag = 0;
+    if (!s->saving && !s->err && s->cap - s->pos >= sizeof next_tag)
+        memcpy(&next_tag, s->buf + s->pos, sizeof next_tag);
+    recomp_callback_state(s, next_tag == NGL_CALLBACK_TAG);
+#endif
+    sound_z80_aot_state(s);
 }
 
 static bool write_file(const char *path, const FileHeader *h, const void *data, size_t n)
@@ -284,6 +321,12 @@ bool state_load(const char *path)
         machine_state(&r);
         adopt_run_mode(&r);
         free(backup.buf);
+#ifdef NGL_AOT_ONLY_68K
+        if (s.unsupported_mode) {
+            set_error("interpreter save state requires the compatibility build");
+            return false;
+        }
+#endif
         set_error("state from another version");
         return false;
     }

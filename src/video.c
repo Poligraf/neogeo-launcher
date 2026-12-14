@@ -8,7 +8,6 @@
 #include "ngcd.h"
 #include <string.h>
 #include <stdlib.h>
-#include "m68k.h"
 static int watch_vram = -1;
 /* diagnostics: NGL_LSPCLOG=prefix:F[:N] records frame F (and the next N-1) for the LSPC simulation (tools/lspc_sim): prefix.vram
    (VRAM at the start of the frame), prefix.lo (zoom table), prefix.wr (LSPC register writes with line and
@@ -128,7 +127,7 @@ void video_lspc_write(uint32_t a, uint16_t v)
     case 0x0: ng->vram_addr = v; break;
     case 0x2:
         if (ng->vram_addr == watch_vram)
-            port_log("VRAM[%04x]=%04x PC=%06x frame %llu line %d\n", ng->vram_addr, v, m68k_get_reg(NULL, M68K_REG_PPC), (unsigned long long)ng->frame, ng->vpos);
+            port_log("VRAM[%04x]=%04x PC=%06x frame %llu line %d\n", ng->vram_addr, v, cpu_debug_pc(), (unsigned long long)ng->frame, ng->vpos);
         last_wlog = vram_log(ng->vram_addr, pos);
         ng->vram[ng->vram_addr] = v;
         ng->vram_addr = (uint16_t)((ng->vram_addr & 0x8000) | ((ng->vram_addr + ng->vram_mod) & 0x7FFF));
@@ -146,7 +145,7 @@ void video_lspc_write(uint32_t a, uint16_t v)
     case 0xC: /* IRQ acknowledge: bit 1 = raster timer, bit 2 = VBlank */
         if (v & 2) ng->irq_pending &= ~(1 << IRQ_TIMER);
         if (v & 4) ng->irq_pending &= ~(1 << IRQ_VBLANK);
-        m68k_update_irq();
+        cpu_update_irq();
         break;
     }
 }

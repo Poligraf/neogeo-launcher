@@ -34,30 +34,46 @@ Select a game and press **A** to play. The title line shows the active filter an
 to cycle through all games, favourites, recently played, Neo Geo CD, AES/MVS cartridges, native, and
 untranslated games. Favourites have a `*` next to the title.
 
+To use your own game titles, put a DAT file (`.dat` or `.xml`, Logiqx XML or ClrMamePro format) in the
+ROM folder. An entry whose name matches a file name without its extension sets that game's title, year
+and maker.
+
 | Status | Meaning |
 |---|---|
 | *Native* | The game has a compiled library. |
 | *Translating* / *Queued* | Translation is running or waiting. |
-| *Interpreter* | The game has no compiled library yet and can still be played. |
+| *Untranslated* | Press **A** to translate the game and play when ready. |
+| *Outdated* | The translation is from an older launcher version. Press **A** to translate it again and play when ready. |
 | *Failed* | The build failed. Open *Game Options → Info → Error* for details. |
+
+The first launch translates the main and sound programs from your game files. This can take several
+minutes. Press **A** on the same game again to cancel the automatic start and let translation finish.
+Translations from an older launcher version are only rebuilt when you ask: press **A**, choose *Translate
+now*, or use *Translate all games*. To rebuild them in the background instead, turn on
+*Settings → Auto-retranslate old games*. If a game reaches code that was missed during translation, the
+game stops and returns to the library.
 
 Highlight *Error* and press **A** to copy the path to `recomp.log`, which contains the full compiler or
 linker message if the build failed.
 
 ## Main menu and settings
 
-- Use *Translate all games* to queue games without a native library. They build one at a time. A build in
+- Use *Translate all games* to queue games without a current native library. They build one at a time. A build in
   progress can finish in the background after you quit the launcher.
 - Use *Rescan folders* after adding or removing ROM files outside the launcher.
 - Under *Updates*, choose *Check for updates*, then *Install and restart*. This works with the Linux
-  AppImage and portable Windows package. Wait for translations to finish before installing. The launcher
-  checks the download's SHA-256 checksum and restarts from the same path.
+  AppImage and portable Windows package. *Auto-check for updates* checks GitHub when the launcher starts
+  and shows the new version next to the current one. Enable *Auto-install updates* to install and restart
+  after any running game and translations have finished. Both options are off by default.
+- The updater verifies the download's SHA-256 checksum and tries to restart with the new version in the
+  AppImage or EXE filename. It keeps the old filename if the new one is unavailable or if the AppImage
+  has portable `.home` or `.config` folders. If the filename changes, update any shortcuts that point to it.
 
 **Settings** saves your changes as you make them.
 
 | Entry | What it changes |
 |---|---|
-| Add folder | Add folders with CD images (`.chd`, `.cue`), MAME or FBNeo cartridge sets (`.zip`), or `.neo` files. The browser starts beside the launcher EXE or AppImage. On Windows, use *Drives* to switch drives. Select an existing folder to remove it from the list. |
+| Add folder | Add folders with CD images (`.chd`, `.cue` with BIN, ISO, MP3 or WAV files, `.iso`, or one of these in a `.zip`), MAME or FBNeo cartridge sets (`.zip`), or `.neo` files. The browser starts beside the launcher EXE or AppImage. On Windows, use *Drives* to switch drives. Select an existing folder to remove it from the list. |
 | Default region | Japan, USA or Europe. This can affect language, text and censorship. |
 | Cartridge system / Free play (arcade) | See [Home and arcade mode](#home-mode-aes-and-arcade-mode-mvs). |
 | Auto-load last save state | Off by default. When on, starts each game from its newest usable save state. *Restart game* starts from the beginning. |
@@ -71,8 +87,8 @@ linker message if the build failed.
 
 ## Game options and game settings
 
-Open *Game Options* with **Y**. Use *Favourite* to mark the game, *Controls* to assign [per-game bindings](#controls),
-or *Play in interpreter* to play without its compiled code. The *Info* section shows the system, title
+Open *Game Options* with **Y**. Use *Favourite* to mark the game and *Controls* to assign
+[per-game bindings](#controls). The *Info* section shows the system, title
 details, set name, play time and last launch.
 
 Use *Translate now* or *Translate again* to build the game's native library, and *Retranslate* to rebuild
@@ -127,6 +143,8 @@ removes the override.
 to see the slot list with save times. *Volume* adjusts audio from 0% to 100%. *Controls* opens the global
 or per-game bindings, and *Game Settings* has region, CPU speed and soft DIPs.
 
+Older save states made while playing in interpreter mode require the earlier launcher to load.
+
 *Resume* closes the menu. *Restart game* starts the game over. *Quit to library* ends the current game,
 or closes the window if started directly from Steam or the command line. *Quit launcher* also closes the library.
 
@@ -137,7 +155,7 @@ or closes the window if started directly from Steam or the command line. *Quit l
 | Shader / Preset | Turn shaders on or off, then pick a bundled CRT preset or one from *My presets*. |
 | Shader settings | *Panel & mask* adjusts the subpixel layout and mask. Open *All parameters* for the full list, or use *Reset parameters*. |
 | Save for | Apply the shader choice to *All games* or *This game*. |
-| Default picture width / This game width | *Auto* uses the known cartridge width, or 320 pixels for CD games and unlisted sets. *304 pixels* crops eight pixels from each side before shaders. *320 pixels* is the default. *Global* follows the default width. |
+| Default picture width / This game width | *Auto* uses the known cartridge width, or 320 pixels for unlisted sets. CD games start at 304 pixels and switch to 320 once the game draws at the edges. *304 pixels* crops eight pixels from each side before shaders. *320 pixels* is the default. *Global* follows the default width. |
 | Scaling / Fullscreen scale | Choose *Fit* to fill the available area or *Integer* for whole-number scaling. For a smaller picture in fullscreen, select *Integer* and set a cap from 1× to 20×. The cap applies with *4:3* or *Square pixels*. *Auto* uses the largest scale that fits. |
 | Aspect ratio | 4:3, Square pixels or Stretch. |
 | Filter | Sharp or Smooth when shaders are off. |
@@ -195,8 +213,8 @@ Run the launcher without arguments to open the library, pass a game path to play
 `--version` to print the version. On Windows use `neogeo-launcher.exe`. On Linux you can use the AppImage
 in place of `neogeo-launcher`.
 
-Direct launches use your saved settings and compiled library, and count towards play time. Games
-without a compiled library run in the interpreter and translate in the background. Command-line options
+Direct launches use your saved settings and compiled library, and count towards play time. If the library
+is missing or outdated, the launcher waits for translation before opening the game. Command-line options
 override settings for that run.
 
 | Option | Meaning |
@@ -210,8 +228,7 @@ override settings for that run.
 | `--cpu-speed PERCENT` | Set CPU speed from 100% (original) to 400%. |
 | `--dip N=V` | Set soft DIP option N to choice V. Both start at 0. See the `OPT` lines of `--print-dips`. |
 | `--count N=V` | Set soft DIP counter N to value V. See the `COUNT` lines of `--print-dips`. |
-| `--interpreter` | Play without compiled code. |
-| `--no-auto-recomp` | Skip background translation. |
+| `--no-auto-recomp` | Require a current compiled library and skip translation. |
 | `--bios <file>` | Use an explicit CD BIOS data file. |
 | `--save-dir <folder>` | Choose the memory card and arcade backup folder. |
 | `--print-dips` | List the game's soft DIP switches and exit. |

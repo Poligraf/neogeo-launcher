@@ -879,29 +879,12 @@ void ngl_insn_waits(void)
 	USE_CYCLES(c);
 }
 
-/* NGL: 68000 base cycles that Musashi's table gets wrong, measured against fx68k (the cycle exact 68000 of the
- * MiSTer cores) for every opcode; applied once to the 68000 table. */
+#include "ngl_cycles.h"
 static void ngl_fix_68000_cycles(void)
 {
-	static int done;
-	unsigned op;
-	if (done) return;
-	done = 1;
-	for (op = 0; op < 0x10000; op++) {
-		unsigned hi = op >> 12, mode = (op >> 3) & 7, opm = (op >> 6) & 7, ea = op & 0x3f;
-		int reg_direct = mode <= 1, imm = ea == 0x3c, d = 0;
-		if (hi == 0x8 || hi == 0x9 || hi == 0xc || hi == 0xd) {
-			if (opm == 2 && reg_direct && !((hi == 0x8 || hi == 0xc) && mode == 1)) d = 2;   /* ADD/SUB/AND/OR.L Rn,Dn: 8 */
-			else if (opm == 7 && (hi == 0x9 || hi == 0xd) && reg_direct) d = 2;               /* ADDA/SUBA.L Rn,An: 8 */
-			else if (opm <= 1 && imm) d = -2;                                                 /* ADD/SUB/AND/OR.B/W #,Dn: 8 */
-			else if (opm == 3 && (hi == 0x9 || hi == 0xd) && imm) d = -2;                     /* ADDA/SUBA.W #,An: 12 */
-		}
-		else if ((op & 0xf1f8) == 0x5048) d = 4;                                                  /* ADDQ.W #,An: 8 */
-		else if ((op & 0xfff8) == 0x0280) d = 2;                                                  /* ANDI.L #,Dn: 16 */
-		else if ((op & 0xf1ff) == 0x013c) d = 2;                                                  /* BTST Dn,#: 10 */
-		else if ((op & 0xffc0) == 0x4ac0 && mode >= 2 && ea != 0x3a && ea != 0x3b && ea != 0x3c) d = -4;  /* TAS <mem>: 14+ */
-		if (d && m68ki_cycles[0][op]) m68ki_cycles[0][op] = (unsigned char)(m68ki_cycles[0][op] + d);
-	}
+    static int done;
+    if (!done) ngl_correct_timings(m68ki_cycles[0]);
+    done = 1;
 }
 
 /* Set the CPU type. */
@@ -1087,8 +1070,8 @@ int m68k_execute(int num_cycles)
 	SET_CYCLES(num_cycles);
 	m68ki_initial_cycles = num_cycles;
 
-	/* See if interrupts came in */
-	m68ki_check_interrupts();
+	/* See if interrupts came in (NGL: not while an SR write delays them, unless stopped) */
+	if (!ngl_irq_delay || CPU_STOPPED) { ngl_irq_delay = 0; m68ki_check_interrupts(); }
 
 	/* Make sure we're not stopped */
 	if(!CPU_STOPPED)
@@ -1127,6 +1110,9 @@ int m68k_execute(int num_cycles)
 			ngl_mus_in_insn = 0;
 			if (ngl_wait_any && !ngl_wdone) ngl_insn_waits();
 			USE_CYCLES(CYC_INSTRUCTION[REG_IR]);
+			if (ngl_irq_delay) {	/* NGL: 2 = this instruction wrote SR, 1 = the one after it has run */
+				if (--ngl_irq_delay == 0) m68ki_check_interrupts();
+			}
 
 			/* Trace m68k_exception, if necessary */
 			m68ki_exception_if_trace(); /* auto-disable (see m68kcpu.h) */
@@ -1142,6 +1128,8 @@ int m68k_execute(int num_cycles)
 	return m68ki_initial_cycles - GET_CYCLES();
 }
 
+
+int ngl_irq_delay;	/* NGL: see m68ki_set_sr */
 
 int m68k_cycles_run(void)
 {

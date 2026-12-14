@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdint.h>
 
 #ifdef _WIN32
 /* ======================================= Windows ======================================= */
@@ -209,6 +210,32 @@ bool plat_game_has_foreground(plat_proc *p)
     if (pid != GetCurrentProcessId()) return false;
     EnumWindows(activate_game_window, (LPARAM)p);
     return foreground_pid() == p->pid;
+}
+
+void plat_note_library_window(void *native_window)
+{
+    char text[32];
+    snprintf(text, sizeof text, "%llx", (unsigned long long)(uintptr_t)native_window);
+    plat_setenv("NGL_LIBRARY_WINDOW", text);
+}
+
+/* Only the foreground process may hand the foreground to another process (SetForegroundWindow rules);
+   a gamepad press does not unlock it the way a key press does. After the game window is gone the library
+   is no longer allowed to raise itself, so the game shows and activates it while it still can. */
+void plat_focus_before_close(bool to_library)
+{
+    if (foreground_pid() != GetCurrentProcessId()) return;
+    const char *text = getenv("NGL_LIBRARY_WINDOW");
+    HWND library = text && *text ? (HWND)(uintptr_t)strtoull(text, NULL, 16) : NULL;
+    DWORD pid = 0;
+    if (!to_library || !library || !IsWindow(library) ||
+        !GetWindowThreadProcessId(library, &pid) || pid == GetCurrentProcessId()) {
+        AllowSetForegroundWindow(ASFW_ANY);   /* restart: the new instance may take the foreground */
+        return;
+    }
+    AllowSetForegroundWindow(pid);
+    ShowWindow(library, IsIconic(library) ? SW_RESTORE : SW_SHOWNA);
+    SetForegroundWindow(library);
 }
 
 bool plat_pid_alive(long pid)
@@ -449,6 +476,8 @@ const char *plat_strcasestr(const char *hay, const char *needle)
 struct plat_proc { pid_t pid; int done, code; };
 const char *plat_spawn_error(void) { return strerror(errno); }
 bool plat_pid_alive(long pid) { return pid > 0 && (kill((pid_t)pid, 0) == 0 || errno == EPERM); }
+void plat_note_library_window(void *native_window) { (void)native_window; }
+void plat_focus_before_close(bool to_library) { (void)to_library; }
 
 plat_proc *plat_spawn(const char *const *argv, const char *log, int flags)
 {

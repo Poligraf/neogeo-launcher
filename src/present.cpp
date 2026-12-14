@@ -360,6 +360,31 @@ bool cartridge_uses_304_pixels(const char *set)
     return false;
 }
 
+/* Neo Geo CD, Auto width (issue #45): taken from the game's own picture. Games made for 304 pixels keep the
+   outer 8 pixels left and right black (masked) apart from the first and last tile row; Auto shows 304
+   pixels until the game draws anything there, then 320 pixels, and remembers that for the game. */
+static int cd_uses_edges = -1;   /* -1 not loaded yet */
+static void cd_auto_crop(const uint32_t *fb, int w, int h)
+{
+    if (cd_uses_edges < 0) {
+        cd_uses_edges = ngl::load_picture_uses_edges(game_name);
+        port_log("picture: CD game %s, auto width %d\n", game_name.c_str(), cd_uses_edges ? 320 : 304);
+    }
+    auto_crop = !cd_uses_edges;
+    if (cd_uses_edges || w != 320 || h < 32) return;
+    for (int y = 8; y < h - 8; y++)
+        for (int x : { 0, 1, 2, 3, 4, 5, 6, 7, 312, 313, 314, 315, 316, 317, 318, 319 }) {
+            uint32_t p = fb[y * w + x];
+            if ((p >> 16 & 0xFF) + (p >> 8 & 0xFF) + (p & 0xFF) < 30) continue;   /* black */
+            cd_uses_edges = 1;
+            auto_crop = false;
+            ngl::save_picture_uses_edges(game_name);
+            port_log("picture: CD game draws at x=%d y=%d (frame %llu), auto width 320\n", x, y,
+                     (unsigned long long)ng->frame);
+            return;
+        }
+}
+
 void ensure_tex(GLuint &tex, GLuint &fbo, int &cw, int &ch, int w, int h, bool linear)
 {
     if (!tex) { glGenTextures(1, &tex); glGenFramebuffers(1, &fbo); cw = ch = 0; }
@@ -407,6 +432,7 @@ void draw_picture(const uint32_t *fb, int w, int h)
     SDL_GL_GetDrawableSize(win, &dw, &dh);
     int source_width = w;
     int width_mode = gcfg.picture_width == ngl::WIDTH_GLOBAL ? cfg.picture_width : gcfg.picture_width;
+    if (ng->sys == SYS_CD) cd_auto_crop(fb, w, h);
     if (w == 320 && (width_mode == ngl::WIDTH_304 || (width_mode == ngl::WIDTH_AUTO && auto_crop))) {
         fb += 8;
         w = 304;

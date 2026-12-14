@@ -1065,6 +1065,8 @@ uint64_t z80_prefetch(z80_t* cpu, uint16_t new_pc) {
 #define _cc_p           (!(cpu->f&Z80_SF))
 #define _cc_m           (cpu->f&Z80_SF)
 
+// NGL: retain the register and ALU helpers in static-only builds.
+#ifndef CHIPS_Z80_NO_TICK
 uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
     pins &= ~(Z80_CTRL_PIN_MASK|Z80_RETI);
     switch (cpu->step) {
@@ -2811,6 +2813,7 @@ step_to: {
     return pins;
 }
 
+#endif // CHIPS_Z80_NO_TICK
 #undef _sa
 #undef _sax
 #undef _sad

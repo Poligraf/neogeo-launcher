@@ -30,7 +30,9 @@ uint32_t ng_pc_hi;   /* NGL: upper PC byte, see cpu.h */
 
 void ng_exception(int vector, uint32_t ret_pc) {
     uint16_t old = ng_get_sr();
+    int written = ng_sr_written;   /* NGL: exception processing is no SR-writing instruction (interrupt latency) */
     ng_set_sr((uint16_t)((old | 0x2000) & ~0x8000));
+    ng_sr_written = written;
     ng_push32(ret_pc);
     ng_push16(old);
     CPU.pc = ng_r32((uint32_t)vector * 4);

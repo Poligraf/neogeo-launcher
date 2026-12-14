@@ -4,6 +4,23 @@ The version is kept in `VERSION`, raised for every release and shown in the libr
 `neogeo-launcher --version`. Release tags are `v<version>`; the AppImage is named
 `NeoGeoLauncher-<version>-x86_64.AppImage`.
 
+## 0.19 – 2026-12-14
+
+- Added optional automatic update checks and installation, with an update notice in the library header.
+- Updates use a versioned AppImage or EXE filename when possible.
+- Games now run without a CPU interpreter: both CPU programs are compiled before playing. Translations from
+  earlier versions have to be rebuilt once.
+- Older translations are rebuilt only when you ask, or automatically with *Auto-retranslate old games*.
+- Added support for more cartridge bank layouts and improved discovery of 68000 routines.
+- Added CD images as CUE sheets with ISO, BIN, MP3 or WAV files, single ISO images and CD images packed in a ZIP.
+- Auto picture width now works for Neo Geo CD games (issue #45).
+- Fixed garbled text with some encrypted .neo files (issue #48).
+- On Windows the library returns to the foreground when a game ends (issue #40).
+- Game titles can come from a DAT file in the ROM folder (issue #44).
+- Fixed the SteamOS install command for the C headers (issue #39).
+- A waiting interrupt starts one instruction after a game allows interrupts again. Games whose interrupts
+  follow each other very closely no longer hang. Timing in some other games shifts by a few CPU cycles.
+
 ## 0.18
 
 - Fixed a black screen when starting Samurai Shodown RPG (issue #41).

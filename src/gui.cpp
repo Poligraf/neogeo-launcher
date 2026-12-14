@@ -4,19 +4,23 @@
  *   and cartridge sets (.zip and .neo, checked with cart_probe()).
  * - Every game has a cache id (neogeo-launcher <game> --print-id, computed in the background and remembered
  *   in ~/.cache/neogeo-launcher/library_ids.tsv). The status comes from the cache directory:
- *   game.so = native, .running = translation in progress, otherwise the game runs in the interpreter.
+ *   game.so = native, .running = translation in progress, otherwise a translation is needed.
  * - Translations run one at a time (tools/recomp_ngcd.py, with a memory limit via systemd-run when
- *   available); a game started without a library also builds one in the background by itself.
+ *   available); Play queues missing libraries before launching the game.
  * - A game runs as a child process of this binary, so the frontend never shares state with it.
  * Nothing here touches game data beyond reading file names and ZIP directories. */
 #include "imgui.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_sdlrenderer2.h"
 #include <SDL.h>
+#ifdef _WIN32
+#include <SDL_syswm.h>
+#endif
 #include "settings.h"
 #include "fullscreen.h"
 #include "neoui.h"
 #include "controls_ui.h"
+#include "datfile.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -27,6 +31,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <set>
 #include <memory>
 #include <functional>
 #include <filesystem>
@@ -44,9 +49,12 @@
 #include "platform.h"
 
 extern "C" {
+#include "recomp_rt.h"
 const char *cart_title(const char *set, const char **year, const char **maker);
 const char *cart_canonical_set(const char *set);
 bool cart_probe(const char *path, bool *kizuna);
+bool disc_archive_is_cd(const char *zip, char *title, size_t size);
+bool cart_neo_info(const char *path, char name[34], char maker[18], unsigned *year);
 int gui_main(const char *argv0);
 const char **ngl_translator_argv(const char *disc, bool learn, const char *board, char buf[2][1100], const char *argv[8]);   /* main.c */
 }
@@ -103,7 +111,7 @@ void save_settings() { ngl::save_settings(g_cfg); }
 
 /* ---------- library -------------------------------------------------------- */
 enum class Sys { CD, AES };
-enum class Status { Unknown, Interpreter, Queued, Translating, Native, Failed };
+enum class Status { Unknown, Untranslated, Queued, Translating, Native, Failed, Outdated };   /* Outdated: library of an older translator generation */
 
 struct Game {
     std::string path, title, set, year, maker;
@@ -161,6 +169,14 @@ void scan_dir(const std::string &dir, int depth, std::vector<Game> &out)
 {
     DIR *d = opendir(dir.c_str());
     if (!d) return;
+    const auto dat = ngl::dat_load_dir(dir);   /* titles from a .dat/.xml beside the games (issue #44) */
+    auto use_dat = [&dat](Game &g) {
+        auto it = dat.find(lower(stem_of(g.path)));
+        if (it == dat.end()) return;
+        g.title = it->second.title;
+        if (!it->second.year.empty()) g.year = it->second.year;
+        if (!it->second.maker.empty()) g.maker = it->second.maker;
+    };
     while (dirent *e = readdir(d)) {
         if (e->d_name[0] == '.') continue;
         std::string p = dir + "/" + e->d_name;
@@ -170,9 +186,12 @@ void scan_dir(const std::string &dir, int depth, std::vector<Game> &out)
         std::string x = ext_of(p);
         Game g;
         g.path = p; g.size = st.st_size; g.mtime = st.st_mtime;
-        if (x == "chd" || x == "cue") {
+        if (x == "chd" || x == "cue" || x == "iso") {
             g.sys = Sys::CD;
             g.title = stem_of(p);
+        } else if (char cd_title[256]; x == "zip" && disc_archive_is_cd(p.c_str(), cd_title, sizeof cd_title)) {
+            g.sys = Sys::CD;                     /* CD image (CUE sheet or ISO) packed in a ZIP */
+            g.title = cd_title;
         } else if (x == "neo" || x == "zip") {
             bool kizuna;
             if (!cart_probe(p.c_str(), &kizuna)) continue;
@@ -188,8 +207,25 @@ void scan_dir(const std::string &dir, int depth, std::vector<Game> &out)
                 const char *set = cart_canonical_set(stem.c_str());
                 if (!strcasecmp(set, "kizuna") || !strcasecmp(set, "kizuna4p")) g.title = stem;
                 else set_cart_title(g, set);
-            } else g.title = stem_of(p);
+            } else {
+                /* .neo: a known set name as file name (aof2.neo), else the title in the header
+                   (NeoBuilder files with any name), else the file name */
+                std::string stem = stem_of(p);
+                const char *set = cart_canonical_set(stem.c_str());
+                char name[34], maker[18]; unsigned year = 0;
+                const char *year_text = nullptr, *maker_text = nullptr;
+                if (const char *title = cart_title(set, &year_text, &maker_text)) {
+                    g.title = title;             /* g.set stays empty: duplicates by game id */
+                    if (year_text) g.year = year_text;
+                    if (maker_text) g.maker = maker_text;
+                } else if (cart_neo_info(p.c_str(), name, maker, &year) && name[0]) {
+                    g.title = name;
+                    if (maker[0]) g.maker = maker;
+                    if (year >= 1990 && year <= 2099) g.year = std::to_string(year);
+                } else g.title = stem;
+            }
         } else continue;
+        if (g.four_player < 0) use_dat(g);
         out.push_back(g);
     }
     closedir(d);
@@ -375,6 +411,20 @@ std::string translation_error(const std::string &dir)
 
 /* ---------- translation queue --------------------------------------------- */
 std::deque<std::string> g_queue;   /* paths */
+extern plat_proc *g_game;
+
+/* Older libraries remain on disk until the translator atomically replaces them. */
+static std::string play_after_translation;
+static int lib_generation(const std::string &dir)
+{
+    int gen = 1;
+    if (FILE *f = fopen((dir + "/generation.txt").c_str(), "r")) {
+        if (fscanf(f, "%d", &gen) != 1) gen = 1;
+        fclose(f);
+    }
+    return gen;
+}
+static std::set<std::string> g_outdated_queued;   /* paths queued for a rebuild of an outdated library */
 
 bool any_running_lock()
 {
@@ -434,12 +484,15 @@ void poll_jobs()
     }
     if (g_job || g_queue.empty() || any_running_lock()) return;
     std::string p = g_queue.front();
+    if (g_game && g_outdated_queued.count(p)) return;   /* background rebuilds wait while a game runs */
     std::lock_guard<std::mutex> lk(g_mx);
     for (auto &g : g_games)
         if (g.key() == p) {
             if (g.id.empty()) return;          /* wait for the id */
             g_queue.pop_front();
-            if (!exists(game_cache(g) + "/game.so")) start_job(g);
+            std::string d = game_cache(g);
+            if (!exists(d + "/game.so") || exists(d + "/game.so.load_error") || lib_generation(d) != NGL_LIB_GENERATION)
+                start_job(g);
             return;
         }
     g_queue.pop_front();                       /* game vanished from the library */
@@ -447,6 +500,7 @@ void poll_jobs()
 
 void cancel_job()
 {
+    if (play_after_translation == g_job_path) play_after_translation.clear();
     if (g_job) plat_stop(g_job);
 }
 
@@ -474,6 +528,8 @@ void mark_duplicates()
 
 void refresh_status()
 {
+    std::vector<std::string> outdated;
+    {
     std::lock_guard<std::mutex> lk(g_mx);
     mark_duplicates();
     for (auto &g : g_games) {
@@ -481,9 +537,22 @@ void refresh_status()
         std::string d = game_cache(g);
         if (g.key() == g_job_path || lock_active(d)) g.status = Status::Translating;
         else if (std::find(g_queue.begin(), g_queue.end(), g.key()) != g_queue.end()) g.status = Status::Queued;
-        else if (exists(d + "/game.so") && !exists(d + "/game.so.load_error")) g.status = Status::Native;
+        else if (exists(d + "/game.so") && !exists(d + "/game.so.load_error")) {
+            if (lib_generation(d) == NGL_LIB_GENERATION) g.status = Status::Native;
+            else if (!g_cfg.auto_retranslate) g.status = Status::Outdated;   /* rebuilt only when asked */
+            else if (!g.dup && !g_outdated_queued.count(g.key())) {
+                outdated.push_back(g.key());
+                g.status = Status::Queued;
+            } else g.status = translation_error(d).empty() ? Status::Outdated : Status::Failed;
+        }
         else if (!translation_error(d).empty()) g.status = Status::Failed;
-        else g.status = Status::Interpreter;
+        else g.status = Status::Untranslated;
+    }
+    }
+    for (auto &p : outdated) {
+        g_outdated_queued.insert(p);
+        enqueue(p);
+        launcher_log("library of %s is from an older translator - rebuilding in the background", p.c_str());
     }
 }
 
@@ -534,15 +603,29 @@ DipInfo read_dips(const Game &g, int region)
 /* ---------- playing -------------------------------------------------------- */
 plat_proc *g_game = nullptr;
 
+SDL_Window *g_win = nullptr;   /* the library window */
+#ifdef _WIN32
+bool g_library_hidden = false;   /* hidden once for the running game; the game shows it again when it ends */
+#endif
 void launch(const Game &g, bool interpreter)
 {
     std::vector<std::string> args = { g_exe, g.path, "--scale", std::to_string(g_cfg.scale) };
     if (g_cfg.fullscreen) args.push_back("--fullscreen");
+#ifdef NGL_AOT_ONLY_68K
+    args.push_back("--no-auto-recomp");  // the library owns the queue
+#else
     if (interpreter) args.push_back("--interpreter");
+#endif
     if (const char *board = g.board_arg()) args.push_back(board);
     std::vector<const char *> av;
     for (auto &a : args) av.push_back(a.c_str());
     av.push_back(nullptr);
+#ifdef _WIN32
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    if (g_win && SDL_GetWindowWMInfo(g_win, &wm)) plat_note_library_window(wm.info.win.window);
+    g_library_hidden = false;
+#endif
     g_game = plat_spawn(av.data(), nullptr, PLAT_GAME_WINDOW);
     if (!g_game) launcher_log("play %s: %s", g.path.c_str(), plat_spawn_error());
 }
@@ -554,7 +637,6 @@ using neoui::Row;
 using neoui::Page;
 using neoui::upper;
 neoui::Menu ui;
-SDL_Window *g_win = nullptr;
 std::vector<SDL_GameController *> g_pads;
 bool g_quit = false;
 
@@ -575,8 +657,9 @@ const char *status_text(Status s)
     case Status::Native: return "NATIVE";
     case Status::Translating: return "TRANSLATING";
     case Status::Queued: return "QUEUED";
-    case Status::Interpreter: return "INTERPRETER";
+    case Status::Untranslated: return "UNTRANSLATED";
     case Status::Failed: return "FAILED";
+    case Status::Outdated: return "OUTDATED";
     default: return "CHECKING";
     }
 }
@@ -586,8 +669,9 @@ ImU32 status_col(Status s)
     case Status::Native: return neoui::COL_GREEN;
     case Status::Translating: return neoui::COL_ORANGE;
     case Status::Queued: return neoui::COL_YELLOW;
-    case Status::Interpreter: return neoui::COL_WHITE;
+    case Status::Untranslated: return neoui::COL_WHITE;
     case Status::Failed: return neoui::COL_RED;
+    case Status::Outdated: return neoui::COL_ORANGE;
     default: return neoui::COL_GREY;
     }
 }
@@ -718,7 +802,7 @@ void settings_page()
                 pop_to(depth);
                 ui.say("FOLDER ADDED: " + d);
             });
-        }, "CD images (.chd, .cue), cartridge sets (.zip, MAME/FBNeo naming) and .neo files"));
+        }, "CD images (.chd, .cue, .iso, or packed in a .zip), cartridge sets (.zip, MAME/FBNeo naming) and .neo files"));
         rows.push_back(neoui::header("GAMES"));
         rows.push_back(neoui::choice("DEFAULT REGION", { "JAPAN", "USA", "EUROPE" }, []() { return g_cfg.region; },
                                      [](int v) { g_cfg.region = v; save_settings(); }, "language, texts and censorship; per game in the game options"));
@@ -732,6 +816,18 @@ void settings_page()
                                      []() { return g_cfg.auto_load_state ? 1 : 0; },
                                      [](int v) { g_cfg.auto_load_state = v != 0; save_settings(); },
                                      "resume from the newest usable save state when starting a game"));
+        rows.push_back(neoui::choice("AUTO-RETRANSLATE OLD GAMES", { "OFF", "ON" },
+                                     []() { return g_cfg.auto_retranslate ? 1 : 0; },
+                                     [](int v) {
+                                         g_cfg.auto_retranslate = v != 0; save_settings();
+                                         if (!v) {   /* drop the background rebuilds; requested ones stay queued */
+                                             for (auto &p : g_outdated_queued)
+                                                 g_queue.erase(std::remove(g_queue.begin(), g_queue.end(), p), g_queue.end());
+                                             g_outdated_queued.clear();
+                                         }
+                                     },
+                                     "on: rebuild translations from an older launcher version in the background; "
+                                     "off: only when you choose TRANSLATE NOW, TRANSLATE ALL GAMES or PLAY"));
         rows.push_back(neoui::number("WINDOW SCALE", []() { return std::to_string(g_cfg.scale) + "X"; },
                                      [](int d) { g_cfg.scale = std::clamp(g_cfg.scale + d, 1, 8); save_settings(); }));
         rows.push_back(neoui::choice("PICTURE WIDTH", { "AUTO", "304 PIXELS", "320 PIXELS" },
@@ -770,6 +866,7 @@ void settings_page()
 
 plat_proc *update_job = nullptr;
 bool update_installing = false;
+bool auto_install_pending = false;
 std::string update_version, update_status;
 
 std::string update_helper()
@@ -783,6 +880,18 @@ std::string update_helper()
 }
 
 std::string update_result_path() { return cache_dir() + "/update-result.txt"; }
+
+bool updater_available()
+{
+    std::error_code error;
+    const auto helper = update_helper();
+    return !helper.empty() && std::filesystem::is_regular_file(std::filesystem::u8path(helper), error);
+}
+
+bool update_busy()
+{
+    return g_game || g_job || !g_queue.empty() || g_id_todo > 0 || any_running_lock();
+}
 
 std::string read_update_line(const std::string &path)
 {
@@ -799,13 +908,14 @@ std::string update_request_path()
     return cache_dir() + "/update-" + std::to_string(getpid()) + ".log";
 }
 
-void start_update(bool install)
+void start_update(bool install, bool automatic = false)
 {
-    if (update_job) return;
-    if (install && (g_job || !g_queue.empty() || any_running_lock() || g_id_todo > 0)) {
-        update_status = "WAIT FOR CHECKING AND TRANSLATION TO FINISH";
+    if (update_job || !updater_available()) return;
+    if (install && update_busy()) {
+        if (!automatic) update_status = "WAIT FOR CHECKING AND TRANSLATION TO FINISH";
         return;
     }
+    auto_install_pending = false;
 #ifdef _WIN32
     std::string python = std::string(plat_exe_dir()) + "/python/python.exe";
 #else
@@ -839,6 +949,7 @@ bool poll_update()
     } else if (!code && output.rfind("AVAILABLE ", 0) == 0) {
         update_version = output.substr(10);
         update_status = "UPDATE AVAILABLE";
+        auto_install_pending = true;
     } else if (output.rfind("ERROR ", 0) == 0) {
         update_status = output.substr(6);
     } else {
@@ -856,11 +967,23 @@ void updates_page()
     }
     ui.push("UPDATES", []() {
         std::vector<Row> rows{neoui::info("CURRENT VERSION", NGL_VERSION)};
-        const auto helper = update_helper();
-        std::error_code error;
-        if (helper.empty() || !std::filesystem::is_regular_file(std::filesystem::u8path(helper), error)) {
+        if (!updater_available()) {
             rows.push_back(neoui::header("USE AN APPIMAGE OR PORTABLE WINDOWS PACKAGE TO UPDATE"));
             return rows;
+        }
+        rows.push_back(neoui::choice("AUTO-CHECK FOR UPDATES", { "OFF", "ON" },
+                                     []() { return g_cfg.auto_check_updates; }, [](int v) {
+            g_cfg.auto_check_updates = v != 0;
+            save_settings();
+            if (v) start_update(false);
+        }, "check GitHub once when the launcher starts"));
+        if (g_cfg.auto_check_updates) {
+            rows.push_back(neoui::choice("AUTO-INSTALL UPDATES", { "OFF", "ON" },
+                                         []() { return g_cfg.auto_install_updates; }, [](int v) {
+                g_cfg.auto_install_updates = v != 0;
+                save_settings();
+                if (v && !update_version.empty()) auto_install_pending = true;
+            }, "install and restart when no game or translation is running"));
         }
         rows.push_back(neoui::action("CHECK FOR UPDATES", []() { start_update(false); },
                                      "checks GitHub for a newer stable release", !update_job));
@@ -881,10 +1004,10 @@ void main_menu_page()
         rows.push_back(neoui::action("BACK TO THE GAMES", []() { ui.pop(); }));
         rows.push_back(neoui::action("TRANSLATE ALL GAMES", []() {
             std::vector<std::string> paths;
-            { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (!g.dup && (g.status == Status::Interpreter || g.status == Status::Unknown || g.status == Status::Failed)) paths.push_back(g.key()); }
+            { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (!g.dup && (g.status == Status::Untranslated || g.status == Status::Unknown || g.status == Status::Failed || g.status == Status::Outdated)) paths.push_back(g.key()); }
             for (auto &p : paths) enqueue(p);
             ui.say(std::to_string(paths.size()) + " GAMES QUEUED");
-        }, "every game without a native library, one at a time"));
+        }, "every game without a current native library, one at a time"));
         rows.push_back(neoui::page_row("SETTINGS", []() { settings_page(); }));
         rows.push_back(neoui::page_row("UPDATES", []() { updates_page(); }));
         rows.push_back(neoui::action("RESCAN FOLDERS", []() { rescan(); refresh_meta(); start_id_worker(); ui.say("FOLDERS SCANNED"); }));
@@ -998,10 +1121,13 @@ void game_options_page(const std::string &path)
             std::lock_guard<std::mutex> lk(g_mx);
             for (auto &x : g_games) if (x.key() == path) x.favourite = gs.favourite;
         }, "favourites have their own filter (Select) and a * in the list"));
-        if (g.status == Status::Interpreter || g.status == Status::Unknown || g.status == Status::Failed)
+        if (g.status == Status::Untranslated || g.status == Status::Unknown || g.status == Status::Failed)
             rows.push_back(neoui::action(g.status == Status::Failed ? "TRANSLATE AGAIN" : "TRANSLATE NOW",
                                          [path]() { enqueue(path); ui.say("QUEUED"); },
                                          "build the native game library in the background"));
+        if (g.status == Status::Outdated)
+            rows.push_back(neoui::action("TRANSLATE NOW", [path]() { enqueue(path); ui.say("QUEUED"); },
+                                         "this translation is from an older launcher version and has to be rebuilt"));
         if (g.status == Status::Native)
             rows.push_back(neoui::action("RETRANSLATE", [path]() {
                 Game gg = game_copy(path);
@@ -1010,10 +1136,13 @@ void game_options_page(const std::string &path)
             }, "rebuild the native game library"));
         if (g.status == Status::Queued)
             rows.push_back(neoui::action("REMOVE FROM QUEUE", [path]() {
+                if (play_after_translation == path) play_after_translation.clear();
                 g_queue.erase(std::remove(g_queue.begin(), g_queue.end(), path), g_queue.end());
             }));
         if (path == g_job_path) rows.push_back(neoui::action("CANCEL TRANSLATION", []() { cancel_job(); ui.say("CANCELLED"); }));
+#ifndef NGL_AOT_ONLY_68K
         rows.push_back(neoui::action("PLAY IN INTERPRETER", [path]() { play(path, true); }, "reference mode without translated code"));
+#endif
         rows.push_back(neoui::header("INFO"));
         Row st = neoui::info("STATUS", status_text(g.status));
         st.value_col = status_col(g.status);
@@ -1143,6 +1272,7 @@ void draw_ui(Uint32 *redraw_in_ms)
     ImDrawList *dl = ImGui::GetBackgroundDrawList();
     neoui::Style st;
     st.heading = "LAUNCHER " NGL_VERSION;
+    if (!update_version.empty()) st.heading += "  |  UPDATE " + update_version;
     st.status = status_line();
     st.background_alpha = 255;
     st.max_cols = 72;
@@ -1155,6 +1285,26 @@ void play(const std::string &path, bool interpreter)
 {
     Game g = game_copy(path);
     if (g.path.empty()) return;
+#ifdef NGL_AOT_ONLY_68K
+    if (play_after_translation == path) {
+        play_after_translation.clear();
+        ui.say("AUTO PLAY CANCELLED");
+        return;
+    }
+    play_after_translation.clear();
+    if (g.id.empty()) { ui.say("WAIT FOR THE GAME CHECK TO FINISH"); return; }
+    std::string dir = game_cache(g);
+    if (path == g_job_path || lock_active(dir) || !exists(dir + "/game.so") ||
+        exists(dir + "/game.so.load_error") || lib_generation(dir) != NGL_LIB_GENERATION) {
+        if (path != g_job_path && !lock_active(dir)) {
+            g_queue.erase(std::remove(g_queue.begin(), g_queue.end(), path), g_queue.end());
+            g_queue.push_front(path);
+        }
+        play_after_translation = path;
+        ui.say("WILL PLAY AFTER TRANSLATION. PRESS PLAY AGAIN TO CANCEL");
+        return;
+    }
+#endif
     /* Release the display before starting the child. Keep the library visible for the focus handoff. */
     bool released = (SDL_GetWindowFlags(g_win) & SDL_WINDOW_FULLSCREEN_DESKTOP) == SDL_WINDOW_FULLSCREEN;
     if (released) {
@@ -1212,6 +1362,7 @@ int gui_main(const char *argv0)
     const char *test_add_dir = getenv("NGL_GUI_TEST_ADD_DIR");
     Uint32 test_add_at = test_add_dir && strrchr(test_add_dir, '@') ? (Uint32)atol(strrchr(test_add_dir, '@') + 1) : 0;
     games_page();
+    if (g_cfg.auto_check_updates) start_update(false);
     if (const char *t = getenv("NGL_GUI_TEST_SETTINGS")) {                     /* test: open game settings */
         std::string found;
         { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (g.path.find(t) != std::string::npos) { found = g.key(); break; } }
@@ -1284,13 +1435,17 @@ int gui_main(const char *argv0)
                 if (window_flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))
                     SDL_RaiseWindow(win);
                 apply_library_fullscreen();
+                if (code == 2 || code == 3) ui.say("GAME STOPPED. CHECK THE TRANSLATION");
                 last_status = 0;
                 redraw = true;
             } else {
 #ifdef _WIN32
                 /* Hiding the active library before the game is foreground can activate another application. */
-                if (!(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN) && plat_game_has_foreground(g_game))
+                if (!g_library_hidden && !(SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN) &&
+                    plat_game_has_foreground(g_game)) {
                     SDL_HideWindow(win);
+                    g_library_hidden = true;   /* the game shows the library again before it closes (#40) */
+                }
 #endif
                 poll_jobs();
                 SDL_Delay(50);
@@ -1308,12 +1463,23 @@ int gui_main(const char *argv0)
         }
         if (now - last_status > 1000) {
             if (!update_installing) poll_jobs();
+            if (auto_install_pending && g_cfg.auto_check_updates && g_cfg.auto_install_updates &&
+                !update_job)
+                start_update(true, true);
             refresh_status();
+            if (!play_after_translation.empty()) {
+                Game pending = game_copy(play_after_translation);
+                if (pending.status != Status::Queued && pending.status != Status::Translating) {
+                    play_after_translation.clear();
+                    if (pending.status == Status::Native) play(pending.key(), false);
+                    else ui.say("CANNOT START GAME. CHECK GAME OPTIONS");
+                }
+            }
             if (g_id_dirty.exchange(false)) { std::lock_guard<std::mutex> lk(g_mx); save_idcache(); }
             if (test_translate && g_id_todo == 0) {
                 test_translate = false;
                 std::vector<std::string> paths;
-                { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (!g.dup && g.status == Status::Interpreter) paths.push_back(g.key()); }
+                { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (!g.dup && (g.status == Status::Untranslated || g.status == Status::Outdated)) paths.push_back(g.key()); }
                 for (auto &p : paths) enqueue(p);
             }
             last_status = now;

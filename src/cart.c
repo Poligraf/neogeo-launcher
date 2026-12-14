@@ -191,6 +191,28 @@ const char *cart_title(const char *set, const char **year, const char **maker)
 
 /* Library view: cheap check whether a ZIP is a Neo Geo cartridge set (central directory only, nothing is
  * unpacked): known MAME layout, or at least one P-ROM and one C-ROM file. BIOS archives are rejected. */
+/* Title fields of a .neo header (as written by NeoBuilder): name and manufacturer, trailing
+   blanks removed (empty when the header leaves them out), and the year (0 when not given). */
+bool cart_neo_info(const char *path, char name[34], char maker[18], unsigned *year)
+{
+    FILE *f = plat_fopen(path, "rb");
+    uint8_t h[0x5E];
+    bool ok = f && fread(h, 1, sizeof h, f) == sizeof h && !memcmp(h, "NEO\1", 4);
+    if (f) fclose(f);
+    if (!ok) return false;
+    memcpy(name, h + 0x2C, 33); name[33] = 0;
+    memcpy(maker, h + 0x4D, 17); maker[17] = 0;
+    char *fields[2] = { name, maker };
+    for (int k = 0; k < 2; k++) {
+        char *s = fields[k];
+        for (char *c = s; *c; c++) if ((unsigned char)*c < 0x20) *c = ' ';
+        size_t n = strlen(s);
+        while (n && s[n - 1] == ' ') s[--n] = 0;
+    }
+    *year = h[0x1C] | h[0x1D] << 8 | h[0x1E] << 16 | (uint32_t)h[0x1F] << 24;
+    return true;
+}
+
 bool cart_probe(const char *zip_path, bool *kizuna)
 {
     *kizuna = false;
@@ -249,9 +271,21 @@ bool cart_load(const char *zip_path, int four_player)
     memset(&z, 0, sizeof z);
     if (!mz_zip_reader_init_file(&z, zip_path, 0)) { port_log("cart: %s is not a readable ZIP\n", zip_path); return false; }
     Part pt[128]; int np = 0;
+    char stem[64];
+    const char *set = cart_stem(zip_path, stem);
+    /* FBNeo-style archives carry clone files in a folder named after the clone (jockeygp.zip:
+       jockeygpa/008-epr_a.p1, issue #50): with files at the top level, a folder of another set is skipped */
+    bool top = false;
+    for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z) && !top; i++) {
+        mz_zip_archive_file_stat st;
+        top = mz_zip_reader_file_stat(&z, i, &st) && !st.m_is_directory && !strchr(st.m_filename, '/');
+    }
     for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z) && np < 128; i++) {
         mz_zip_archive_file_stat st;
         if (!mz_zip_reader_file_stat(&z, i, &st) || st.m_is_directory) continue;
+        const char *slash = strchr(st.m_filename, '/');
+        if (top && slash && ((size_t)(slash - st.m_filename) != strlen(set) ||
+                             strncasecmp(st.m_filename, set, strlen(set)))) continue;
         int num, k = classify(st.m_filename, &num);
         if (st.m_uncomp_size > 0x200000 * 8 + 1 && k == K_NONE) continue;
         Part *p = &pt[np];
@@ -264,8 +298,6 @@ bool cart_load(const char *zip_path, int four_player)
     mz_zip_reader_end(&z);
     qsort(pt, (size_t)np, sizeof *pt, cmp_part);
 
-    char stem[64];
-    const char *set = cart_stem(zip_path, stem);
     for (int i = 0; i < np; i++) {
         if (!kizuna_zip_program(pt[i].size, pt[i].crc)) continue;
         bool board = four_player >= 0 ? four_player != 0 : cart_uses_ftc1b(set);
@@ -337,8 +369,9 @@ bool cart_load(const char *zip_path, int four_player)
         }
         if (!ng->m1) { port_log("cart: no M1-ROM\n"); ok = false; }
     }
-    if (ok && by_table) {                                 /* decryption/protection (cart_prot.c), then the
-                                                             header */
+    if (ok && (by_table || known)) {                      /* decryption/protection (cart_prot.c), then the
+                                                             header; a known set without a layout (jockeygp:
+                                                             MAME fills its second P-ROM MiB) by extension */
         if (!ng->fix_size) ng->fix_size = 0x20000;
         cart_prot_load(set, false);
         if (!header_ok(ng->prom, ng->prom_size)) {
@@ -559,11 +592,22 @@ void cart_set_bank_base(uint32_t base)
     recomp_bank_changed();
 }
 
+uint32_t cart_standard_bank_base(uint32_t n)
+{
+    uint32_t banked = ng->prom_size > 0x100000 ? ng->prom_size - 0x100000 : 0x100000;
+    return 0x100000 + (n * 0x100000) % (banked < 0x100000 ? 0x100000 : banked);
+}
+
+void cart_bank_name(uint32_t base, char *name, size_t size)
+{
+    if (!(base & 0xFFFFF)) snprintf(name, size, "BANK%u", (base - 0x100000) >> 20);
+    else snprintf(name, size, "BANKX%06x", base);
+}
+
 void cart_set_bank(uint32_t n)
 {
     ng->prom_bank = n;
-    uint32_t banked = ng->prom_size > 0x100000 ? ng->prom_size - 0x100000 : 0x100000;
-    cart_set_bank_base(0x100000 + (n * 0x100000) % (banked < 0x100000 ? 0x100000 : banked));
+    cart_set_bank_base(cart_standard_bank_base(n));
 }
 
 /* Cache and state identity: the same P-ROM can run on two different boards. */

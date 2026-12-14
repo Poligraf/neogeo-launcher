@@ -30,9 +30,14 @@
  *   --print-id           print the disc/set id and exit
  *   --print-wait         print the bus wait states (P-ROM, bank window, card) and exit (translator)
  *   --verify             check every native block against the interpreter (slow)
+ *   --aot-strict-68k     headless only: require an AOT entry for every game 68000 instruction
  *   --profile <file>     log loads and interpreter entries for the recompiler
  *   --export-prg <dir>   store loaded program files for the recompiler
  *   --extract-prg <dir>  store all program files (*.PRG, *.ACM) and IPL.TXT of the disc and exit
+ *   --extract-disc-file <name> <path>  copy a named CD file without booting the game
+ *   --list-disc-files    print the names and sizes of the files on the disc and exit
+ *   --extract-cart-program <path>    write decoded P-ROM and list static bank windows
+ *   --extract-z80-program <path>     write the cartridge Z80 program (whole M1 ROM as loaded)
  *   --export-neo <file>  write the loaded cartridge as a .neo file (reference runs with Geolith) and exit
  *   --press F:KEYS       press keys from frame F for 6 frames (s=start, a,b,c,d, U,D,L,R, o=coin)
  *   --mvs / --aes        cartridge in arcade mode (MVS: coins, credits, title) or home mode (default: settings)
@@ -41,7 +46,9 @@
  *   --cpu-speed PERCENT  68000 overclock, 100-400 (default: game settings, 100 = original) */
 #include "ngcd.h"
 #include "savestate.h"
+#ifndef NGL_AOT_ONLY_68K
 #include "m68k.h"
+#endif
 #include "recomp_rt.h"
 #include "input.h"
 #include "platform.h"
@@ -93,7 +100,11 @@ static const struct { const char *set; unsigned char rom, port; } cart_waits[] =
     { "kof98h", 0, 1 }, { "kof99", 0, 1 }, { "kof2000", 0, 1 }, { "kof2000n", 0, 1 }, { "kof2001h", 0, 1 },
 };
 int ngl_wait_rom, ngl_wait_port, ngl_wait_card;
+#ifdef NGL_AOT_ONLY_68K
+unsigned char ngl_wz[16];   /* wait table used by the translated bus helpers */
+#else
 void ngl_wait_set(const unsigned char wz[16]);
+#endif
 static void ngl_wait_setup(const char *set, bool cart)
 {
     unsigned char wz[16] = { 0 };
@@ -103,24 +114,35 @@ static void ngl_wait_setup(const char *set, bool cart)
         if (!strcasecmp(set, cart_waits[i].set)) { ngl_wait_rom = cart_waits[i].rom; ngl_wait_port = cart_waits[i].port; }
     wz[0] = (unsigned char)ngl_wait_rom; wz[2] = (unsigned char)ngl_wait_port;
     for (int i = 8; i < 12; i++) wz[i] = (unsigned char)ngl_wait_card;
-    ngl_wait_set(wz);
+#ifdef NGL_AOT_ONLY_68K
+    memcpy(ngl_wz, wz, sizeof ngl_wz);
+#else
+    ngl_wait_set(wz);   /* also updates the interpreter's fast-path flag */
+#endif
 }
+#ifndef NGL_AOT_ONLY_68K
 int ngl_musashi_boundary_pos(void);
 int ngl_irq_boundary_pos(void)   /* Musashi is taking an interrupt (interpreter, or a section of it) */
 {
     return (recomp_active() ? recomp_line_now() : ngl_int_seg + ngl_int_carry) + ngl_musashi_boundary_pos();
 }
+#endif
 
 /* ngl_int_seg / ngl_int_carry and the recompiler's line counters are in the 68000's own cycles */
 int ngl_line_pos(void)
 {
-    return ngl_pos_of(recomp_active() ? recomp_line_pos() : ngl_int_seg + ngl_int_carry + ngl_musashi_insn_pos());
+#ifndef NGL_AOT_ONLY_68K
+    if (!recomp_active()) return ngl_pos_of(ngl_int_seg + ngl_int_carry + ngl_musashi_insn_pos());
+#endif
+    return ngl_pos_of(recomp_line_pos());
 }
 void ngl_seg_request_break(void)
 {
     ngl_seg_break = 1;
-    if (recomp_active()) recomp_request_exit();
-    else m68k_end_timeslice();
+#ifndef NGL_AOT_ONLY_68K
+    if (!recomp_active()) { m68k_end_timeslice(); return; }
+#endif
+    recomp_request_exit();
 }
 NGCD *ng = &machine;
 double ngl_master_clock = MASTER_CLOCK_HOME;
@@ -210,6 +232,7 @@ const char **ngl_translator_argv(const char *disc, bool learn, const char *board
         if (f) fclose(f); else buf[1][0] = 0;
     }
     if (!buf[1][0]) return NULL;
+    plat_setenv("NGL_BIN_DIR", ed);  /* use the matching launcher and translator in out-of-tree builds */
 #ifdef _WIN32
     snprintf(buf[0], 1100, "%s/python/python.exe", ed);
 #else
@@ -218,11 +241,54 @@ const char **ngl_translator_argv(const char *disc, bool learn, const char *board
     int n = 0;
     argv[n++] = buf[0]; argv[n++] = "-I"; argv[n++] = buf[1]; argv[n++] = disc;
     if (learn) argv[n++] = "--learn";
+    else argv[n++] = "--media-only";
     if (board) argv[n++] = board;
     argv[n] = NULL;
     return argv;
 }
 
+#ifdef NGL_AOT_ONLY_68K
+static bool current_library(const char *lib)
+{
+    char marker[1100];
+    snprintf(marker, sizeof marker, "%.*s/generation.txt", (int)(strrchr(lib, '/') - lib), lib);
+    FILE *f = fopen(marker, "r");
+    if (!f) return false;
+    int gen;
+    bool ok = fscanf(f, "%d", &gen) == 1 && gen == NGL_LIB_GENERATION;
+    fclose(f);
+    return ok && !access(lib, F_OK);
+}
+
+/* A direct launch (e.g. from Steam) has no library window to manage the queue. */
+static bool translate_before_play(const char *disc, const char *lib)
+{
+    char dir[1024], lock[1100], logp[1100], buf[2][1100];
+    const char *argv[8];
+    const char *board = cart_settings_set() ? (ngl_ftc1b ? "--four-player" : "--two-player") : NULL;
+    if (!ngl_translator_argv(disc, false, board, buf, argv)) {
+        fprintf(stderr, "Cannot find the translator\n");
+        return false;
+    }
+    snprintf(dir, sizeof dir, "%.*s", (int)(strrchr(lib, '/') - lib), lib);
+    mkdirs(dir);
+    snprintf(lock, sizeof lock, "%s/.running", dir);
+    snprintf(logp, sizeof logp, "%s/recomp.log", dir);
+    FILE *lf = fopen(lock, "wx");
+    if (!lf) {
+        fprintf(stderr, "Translation already running or cache not writable: %s\n", dir);
+        return false;
+    }
+    fclose(lf);
+    port_log("Translating before launch (log: %s)\n", logp);
+    plat_proc *proc = plat_spawn(argv, logp, PLAT_NO_WINDOW);
+    int status = -1;
+    if (proc) { if (!plat_wait(proc, &status)) status = -1; plat_free(proc); }
+    remove(lock);
+    if (status) fprintf(stderr, "Translation failed, see %s\n", logp);
+    return !status;
+}
+#else
 static void start_background_recomp(const char *disc, const char *lib_path, bool learn)
 {
     char lock[1100], dir[1024], logp[1100], buf[2][1100];
@@ -256,6 +322,8 @@ static void start_background_recomp(const char *disc, const char *lib_path, bool
 #endif
     port_log("%s started in the background (log: %s)\n", learn ? "Incremental translation" : "Recompilation", logp);
 }
+
+#endif
 
 /* Test: NGL_RANDOM_INPUT=seed - reproducible random input (new every 8 frames), for coverage tests of the
  * recompiled code beyond the training scenario (headless and windowed). */
@@ -303,12 +371,25 @@ static void random_input(void)
 static void run_68k_to(int pos)
 {
     pos = ngl_raw_of(pos);
-    if (recomp_active()) { recomp_run_to(pos); return; }
-    int run = pos - ngl_int_seg - ngl_int_carry;
-    int used = run > 0 ? m68k_execute(run) : 0;
-    int p = ngl_int_seg + ngl_int_carry + used;
-    if (p >= pos) { ngl_int_seg = pos; ngl_int_carry = p - pos; }
-    else { ngl_int_seg = p; ngl_int_carry = 0; }            /* stopped early (ngl_seg_break) */
+#ifndef NGL_AOT_ONLY_68K
+    if (!recomp_active()) {
+        int run = pos - ngl_int_seg - ngl_int_carry;
+        int used = run > 0 ? m68k_execute(run) : 0;
+        int p = ngl_int_seg + ngl_int_carry + used;
+        if (p >= pos) { ngl_int_seg = pos; ngl_int_carry = p - pos; }
+        else { ngl_int_seg = p; ngl_int_carry = 0; }        /* stopped early (ngl_seg_break) */
+        return;
+    }
+#endif
+    recomp_run_to(pos);
+}
+
+static uint32_t current_68k_pc(void)
+{
+#ifndef NGL_AOT_ONLY_68K
+    if (!recomp_active()) return m68k_get_reg(NULL, M68K_REG_PC);
+#endif
+    return recomp_current_pc();
 }
 
 static int line_now_raw(void) { return recomp_active() ? recomp_line_now() : ngl_int_seg + ngl_int_carry; }
@@ -337,7 +418,7 @@ static void run_line_68k(int line)
             if (ng->lspc_mode & 0x10) {
                 video_log_irq((int)ng->timer_count + 1);
                 ng->irq_pending |= 1 << IRQ_TIMER;  /* raster timer: level 3, vector $64 */
-                m68k_update_irq();
+                cpu_update_irq();
             }
             /* without auto reload the 32-bit counter wraps and expires again after 2^32 pixels */
             ng->timer_count += (ng->lspc_mode & 0x80) ? (int64_t)ng->timer_reload + 1 : (int64_t)1 << 32;
@@ -357,24 +438,20 @@ static void run_frame(void)
         if (line == VBLANK_LINE) {
             ng->irq_pending |= 1 << IRQ_VBLANK; /* VBlank: level 1, vector $68 */
             if (ng->lspc_mode & 0x40) ng->timer_count = ng->timer_reload + 1;
-            m68k_update_irq();
+            cpu_update_irq();
         }
         run_line_68k(line);
         {   /* diagnostics: NGL_LINELOG=file logs the PC at the end of each line */
             static FILE *ll; static int ll_init;
             if (!ll_init) { ll_init = 1; const char *e = getenv("NGL_LINELOG"); if (e) ll = fopen(e, "w"); }
             if (ll) fprintf(ll, "%llu %d %06x %d\n", (unsigned long long)ng->frame, line,
-                            recomp_active() ? recomp_current_pc() : m68k_get_reg(NULL, M68K_REG_PC),
+                            current_68k_pc(),
                             recomp_active() ? recomp_overshoot() : ngl_int_carry);
         }
-        if (hle_watchdog_line()) {   /* charge the reset cycles at the start of the next line in either mode */
-            int rc = m68k_execute(1);
-            if (recomp_active()) {
-                recomp_sync_from_musashi();
-                recomp_set_reset_deficit(rc);
-            } else {
-                ngl_int_carry += rc;
-            }
+        if (hle_watchdog_line()) {
+#ifndef NGL_AOT_ONLY_68K
+            if (!recomp_active()) ngl_int_carry += m68k_execute(1);
+#endif
         }
         sound_run_line();
         video_line_end(line, framebuf);
@@ -548,14 +625,18 @@ int main(int argc, char **argv)
     SDL_SetMainReady();
     bool restarting = getenv("NGL_GAME_RESTART") != NULL;
     if (restarting) plat_unsetenv("NGL_GAME_RESTART");
-    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--gui"))) return gui_main(argv[0]);
+    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--gui"))) {
+        return gui_main(argv[0]);
+    }
     if (argc == 2 && !strcmp(argv[1], "--version")) { printf("Neo Geo Launcher %s\n", NGL_VERSION); return 0; }
     bool fullscreen = false;
     int region_cli = 0, mvs_cli = -1, free_play_cli = -1, cpu_cli = -1, four_player = -1;
     const char *disc = NULL, *lo = NULL, *bios = NULL, *recomp_lib = NULL, *profile_path = NULL;
     bool print_wait = false;
-    bool force_interp = false, print_id = false, print_dips = false, auto_recomp = true;
+    bool force_interp = false, print_id = false, print_dips = false, auto_recomp = true, list_files = false;
+    bool strict_68k = false, verify = false;
     const char *extract_dir = NULL, *learn_dir = NULL, *export_neo = NULL;
+    const char *extract_name = NULL, *extract_path = NULL, *extract_cart = NULL, *extract_z80 = NULL;
     int scale = 3;
     long headless = 0;
     const char *wav = NULL;
@@ -575,11 +656,13 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--bios") && i + 1 < argc) bios = argv[++i];
         else if (!strcmp(argv[i], "--recomp") && i + 1 < argc) recomp_lib = argv[++i];
         else if (!strcmp(argv[i], "--profile") && i + 1 < argc) profile_path = argv[++i];
-        else if (!strcmp(argv[i], "--verify")) recomp_enable_verify();
+        else if (!strcmp(argv[i], "--verify")) verify = true;
+        else if (!strcmp(argv[i], "--aot-strict-68k")) strict_68k = true;
         else if (!strcmp(argv[i], "--interpreter")) force_interp = true;
         else if (!strcmp(argv[i], "--no-auto-recomp")) auto_recomp = false;
         else if (!strcmp(argv[i], "--learn") && i + 1 < argc) learn_dir = argv[++i];
         else if (!strcmp(argv[i], "--print-id")) print_id = true;
+        else if (!strcmp(argv[i], "--list-disc-files")) list_files = true;
         else if (!strcmp(argv[i], "--print-wait")) print_wait = true;
         else if (!strcmp(argv[i], "--print-dips")) print_dips = true;
         else if (!strcmp(argv[i], "--export-neo") && i + 1 < argc) export_neo = argv[++i];
@@ -601,6 +684,28 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--export-prg") && i + 1 < argc) recomp_set_export_dir(argv[++i]);
         else if (!strcmp(argv[i], "--extract-prg") && i + 1 < argc) extract_dir = argv[++i];
+        else if (!strcmp(argv[i], "--extract-disc-file")) {
+            if (i + 2 >= argc) {
+                fprintf(stderr, "--extract-disc-file requires a disc filename and output path\n");
+                return 2;
+            }
+            extract_name = argv[++i];
+            extract_path = argv[++i];
+        }
+        else if (!strcmp(argv[i], "--extract-z80-program")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--extract-z80-program requires an output path\n");
+                return 2;
+            }
+            extract_z80 = argv[++i];
+        }
+        else if (!strcmp(argv[i], "--extract-cart-program")) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--extract-cart-program requires an output path\n");
+                return 2;
+            }
+            extract_cart = argv[++i];
+        }
         else if (!strcmp(argv[i], "--save-dir") && i + 1 < argc) snprintf(ng->save_dir, sizeof ng->save_dir, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--no-card")) ng->save_dir[0] = 0;
         else if (!strcmp(argv[i], "--lo") && i + 1 < argc) lo = argv[++i];
@@ -628,12 +733,99 @@ int main(int argc, char **argv)
         fprintf(stderr, "usage: %s <disc.cue|disc.chd|set.zip|game.neo> [--lo 000-lo.lo] [--scale N] [--trace] [--headless N] [--shot F:x.ppm] [--press F:keys]\n", argv[0]);
         return 1;
     }
+#ifdef NGL_AOT_ONLY_68K
+    if (force_interp || verify || learn_dir) {
+        fprintf(stderr, "Interpreter, verify and learn require a developer build with NGL_REFERENCE_CPUS=ON\n");
+        return 2;
+    }
+    strict_68k = !print_dips;
+#else
+    if (strict_68k) {
+        if (headless <= 0 || force_interp || verify || learn_dir || print_id || print_wait ||
+            print_dips || extract_dir || extract_name || extract_cart || extract_z80 || export_neo) {
+            fprintf(stderr, "--aot-strict-68k requires a positive --headless run without interpreter, verify, learn or query modes\n");
+            return 2;
+        }
+        auto_recomp = false;
+        recomp_enable_strict_68k();
+    }
+    if (verify) recomp_enable_verify();
+#endif
     size_t dl = strlen(disc);
-    bool cart = dl > 4 && (!strcasecmp(disc + dl - 4, ".zip") || !strcasecmp(disc + dl - 4, ".neo"));
+    bool cart = dl > 4 && ((!strcasecmp(disc + dl - 4, ".zip") && !disc_archive_is_cd(disc, NULL, 0)) ||
+                           !strcasecmp(disc + dl - 4, ".neo"));
+    if (extract_name) {
+        if (cart || !disc_open(disc)) {
+            fprintf(stderr, "--extract-disc-file requires a readable CD image\n");
+            return 1;
+        }
+        static uint8_t bytes[0x400000];
+        long size = disc_file_size(extract_name);
+        if (size <= 0 || size > (long)sizeof bytes || disc_read_file(extract_name, bytes, size) != size) {
+            fprintf(stderr, "Cannot read disc file %s\n", extract_name);
+            return 1;
+        }
+        FILE *output = plat_fopen(extract_path, "wb");
+        if (!output) {
+            fprintf(stderr, "Cannot open the disc extraction output\n");
+            return 1;
+        }
+        bool complete = fwrite(bytes, 1, (size_t)size, output) == (size_t)size;
+        if (fclose(output) || !complete) {
+            fprintf(stderr, "Cannot write the extracted disc file\n");
+            return 1;
+        }
+        return 0;
+    }
     if (cart && !cart_load(disc, four_player)) { fprintf(stderr, "could not load cartridge set\n"); return 1; }
     if (four_player == 1 && !ngl_ftc1b) {
         fprintf(stderr, "Four-player board is unavailable for this ROM\n");
         return 1;
+    }
+    if (extract_z80) {
+        if (!cart || !ng->m1_size) {
+            fprintf(stderr, "--extract-z80-program requires a cartridge with an M1 ROM\n");
+            return 1;
+        }
+        FILE *output = plat_fopen(extract_z80, "wb");
+        if (output == NULL) {
+            fprintf(stderr, "Cannot open the Z80 program output\n");
+            return 1;
+        }
+        bool complete = fwrite(ng->m1, 1, ng->m1_size, output) == ng->m1_size;
+        if (fclose(output) || !complete) {
+            fprintf(stderr, "Cannot write the Z80 program\n");
+            return 1;
+        }
+        return 0;
+    }
+    if (extract_cart) {
+        if (!cart) {
+            fprintf(stderr, "--extract-cart-program requires a cartridge image\n");
+            return 1;
+        }
+        uint32_t offsets[CART_MAX_MEDIA_BANKS];
+        size_t count = cart_media_banks(offsets);
+        FILE *output = plat_fopen(extract_cart, "wb");
+        if (!output) {
+            fprintf(stderr, "Cannot open the cartridge program output\n");
+            return 1;
+        }
+        bool complete = fwrite(ng->prom, 1, ng->prom_size, output) == ng->prom_size;
+        if (fclose(output) || !complete) {
+            fprintf(stderr, "Cannot write the extracted cartridge program\n");
+            return 1;
+        }
+        if (count == SIZE_MAX) {               /* the program is written: the driver finds the windows itself */
+            fprintf(stderr, "Media-only extraction does not support dynamic PVC bank addresses\n");
+            return 1;
+        }
+        for (size_t i = 0; i < count; i++) {
+            char name[32];
+            cart_bank_name(offsets[i], name, sizeof name);
+            printf("%s %06x\n", name, offsets[i]);
+        }
+        return 0;
     }
     if (!headless && !print_id && !print_wait && !print_dips && !extract_dir && !profile_path) {
         /* windowed play: region and soft DIPs from the launcher settings (settings.h), unless given here */
@@ -692,6 +884,11 @@ int main(int argc, char **argv)
     } else {
     if (!disc_open(disc)) { fprintf(stderr, "could not read disc\n"); return 1; }
     if (print_id) { printf("%08x\n", disc_id()); return 0; }
+    if (list_files) {
+        for (int i = 0; i < disc_file_count(); i++)
+            printf("%s %ld\n", disc_file_name(i), disc_file_size(disc_file_name(i)));
+        return 0;
+    }
     if (print_wait) { printf("0 0 0\n"); return 0; }
     if (extract_dir) {   /* for the static recompilation of all program files (stays local) */
         static uint8_t buf[0x200000]; int n = 0;
@@ -710,14 +907,20 @@ int main(int argc, char **argv)
         return 0;
     }
     }
-    /* only a game that is played translates and learns; queries (--print-dips from the library's game settings,
+    /* only a game that is played translates; queries (--print-dips from the library's game settings,
        --print-id, exports) must not start a translation outside the library's queue */
     if (print_id || print_wait || print_dips || extract_dir || profile_path || export_neo) auto_recomp = false;
-    if (!recomp_lib && !force_interp) {   /* look for the game library in the cache */
+    if (!recomp_lib && !force_interp && !print_dips) {   /* look for the game library in the cache */
         uint32_t game_id = cart ? cart_id() : disc_id();
         const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
         if (xdg && *xdg) snprintf(auto_lib, sizeof auto_lib, "%s/neogeo-launcher/recomp/%08x/game.so", xdg, game_id);
         else if (home) snprintf(auto_lib, sizeof auto_lib, "%s/.cache/neogeo-launcher/recomp/%08x/game.so", home, game_id);
+#ifdef NGL_AOT_ONLY_68K
+        if (auto_recomp && !headless && auto_lib[0] && !current_library(auto_lib)) {
+            if (!translate_before_play(disc, auto_lib)) return 2;
+        }
+        if (auto_lib[0] && !access(auto_lib, F_OK)) recomp_lib = auto_lib;
+#else
         FILE *f = auto_lib[0] ? fopen(auto_lib, "rb") : NULL;
         if (f) {
             fclose(f); recomp_lib = auto_lib;
@@ -729,9 +932,10 @@ int main(int argc, char **argv)
             }
         }
         else {
-            port_log("note: no game library found (%s) - interpreter mode\n", auto_lib);
+            if (!strict_68k) port_log("note: no game library found (%s) - interpreter mode\n", auto_lib);
             if (auto_recomp && !headless) start_background_recomp(disc, auto_lib, false);
         }
+#endif
     }
     if (force_interp) recomp_lib = NULL;
 
@@ -748,20 +952,23 @@ int main(int argc, char **argv)
     video_init(lo);
     bus_init();
     sound_init();
+#ifndef NGL_AOT_ONLY_68K
     m68k_init();
     m68k_set_cpu_type(M68K_CPU_TYPE_68000);
+#endif
     recomp_init();
     if (profile_path) recomp_open_profile(profile_path);
     if (recomp_lib == auto_lib && auto_lib[0]) {
-        /* the cached game library: if it cannot be loaded (removed or blocked by a virus scanner, damaged), play
-           in the interpreter and leave the reason next to it for the library (gui.cpp shows FAILED) */
+        /* Leave load failures next to the library so the frontend can show the cause. */
         char ep[1100];
         snprintf(ep, sizeof ep, "%s.load_error", auto_lib);
         if (!recomp_load_library(recomp_lib)) {
             if (strstr(recomp_load_error(), "another launcher version")) {
                 /* translated by an older launcher (other cycle counts or interface): translate again */
                 remove(ep);
+#ifndef NGL_AOT_ONLY_68K
                 if (auto_recomp && !headless) start_background_recomp(disc, auto_lib, false);
+#endif
             } else {
                 FILE *f = fopen(ep, "w");
                 if (f) { fprintf(f, "%s\n", recomp_load_error()); fclose(f); }
@@ -769,7 +976,14 @@ int main(int argc, char **argv)
             recomp_lib = NULL;
             learn_dir = NULL;
         } else remove(ep);
-    } else if (recomp_lib && !recomp_load_library(recomp_lib)) return 1;
+    } else if (recomp_lib && !recomp_load_library(recomp_lib)) {
+        if (strict_68k) fprintf(stderr, "AOT 68000 requires a compatible game library: %s\n", recomp_load_error());
+        return strict_68k ? 2 : 1;
+    }
+    if (strict_68k && !recomp_active()) {
+        fprintf(stderr, "AOT requires a current game library. Translate this game in the library first.\n");
+        return 2;
+    }
     if (learn_dir && recomp_active()) recomp_enable_learning(learn_dir);
     if (cart)     /* report the P-ROM like a loaded program file; recomp_bank_changed reports banks when
                      switching */
@@ -777,11 +991,6 @@ int main(int argc, char **argv)
     hle_boot();
     if (print_dips) { hle_print_dips(); return 0; }
     state_init(framebuf, sizeof framebuf, cart ? cart_id() : disc_id());
-    if (recomp_active()) {
-        int rc = m68k_execute(1);     /* Musashi consumes the reset cycles here (no instruction) */
-        recomp_sync_from_musashi();
-        recomp_set_reset_deficit(rc); /* line 0 gets 768 - rc cycles, as in the interpreter */
-    }
 
     if (headless) {
         int16_t dump[4096 * 2];
@@ -809,11 +1018,9 @@ int main(int argc, char **argv)
                     if (e && strchr(e, '@')) { poke_adr = strtol(e, NULL, 16); poke_frame = atol(strchr(e, '@') + 1); } }
                 if ((long)ng->frame == poke_frame) {   /* addr@frame[=value16]: without a value, the existing
                                                           value */
-                    extern void m68k_write_memory_8(unsigned int, unsigned int);
-                    extern void m68k_write_memory_16(unsigned int, unsigned int);
                     const char *v = strchr(getenv("NGL_POKE"), '=');
-                    if (v) m68k_write_memory_16((unsigned)poke_adr, (unsigned)strtoul(v + 1, NULL, 16));
-                    else m68k_write_memory_8((unsigned)poke_adr, ng->ram[poke_adr & 0x1FFFFF]);
+                    if (v) cpu_write16((unsigned)poke_adr, (uint16_t)strtoul(v + 1, NULL, 16));
+                    else cpu_write8((unsigned)poke_adr, ng->ram[poke_adr & 0x1FFFFF]);
                 }
             }
             run_frame();
@@ -857,6 +1064,7 @@ int main(int argc, char **argv)
             fseek(wf, 40, SEEK_SET); fwrite(&wbytes, 4, 1, wf);
             fclose(wf);
         }
+        port_log("headless: board=%s\n", cart ? (ngl_mvs ? "MVS" : "AES") : "CD");
         { extern void sound_stats(void); sound_stats(); }
         recomp_stats();
         if (learn_dir && recomp_active()) port_log("learn: %d new entries in %s/learned.txt\n", recomp_learned_new(), learn_dir);
@@ -866,7 +1074,7 @@ int main(int argc, char **argv)
             port_log("Video: spr_disable=%d fix_disable=%d video_enable=%d, %d sprites with height>0, palette[1][1]=%04x\n",
                      ng->spr_disable, ng->fix_disable, ng->video_enable, used, ng->pal[ng->pal_bank][17]);
         }
-        port_log("headless: %ld Frames, PC=%06x\n", headless, m68k_get_reg(NULL, M68K_REG_PC));
+        port_log("headless: %ld Frames, PC=%06x\n", headless, current_68k_pc());
         return 0;
     }
 
@@ -1063,6 +1271,7 @@ int main(int argc, char **argv)
             else if (now - next > 100) next = now;
         } else next = now_ms();
     }
+    plat_focus_before_close(!restart && !quit_all);   /* Windows: back to the library window (issue #40) */
     present_close();
     if (restart) {                                /* restart the game with the same arguments (new settings apply) */
         if (adev) SDL_CloseAudioDevice(adev);
@@ -1082,9 +1291,11 @@ int main(int argc, char **argv)
 #endif
     }
     SDL_Quit();
+#ifndef NGL_AOT_ONLY_68K
     if (learn_dir && recomp_learned_new() > 0 && recomp_lib == auto_lib) {
         port_log("recomp: %d new entries learned\n", recomp_learned_new());
         start_background_recomp(disc, auto_lib, true);
     }
+#endif
     return quit_all ? NGL_EXIT_QUIT_ALL : 0;
 }

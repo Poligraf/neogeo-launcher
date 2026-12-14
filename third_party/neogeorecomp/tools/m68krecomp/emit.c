@@ -43,7 +43,13 @@ static void ea_addr(FILE *o, const ea_t *e, int size, const char *var) {
         break;
     /* Keep all 32 bits: LEA/PEA of a sign-extended .w address must see
      * $FFFFxxxx; the bus masks to 24 bits on access. */
-    case EA_ABS: fprintf(o, "uint32_t %s = 0x%08Xu; ", var, e->value); break;
+    case EA_ABS:
+        if (e->patched) {           /* NGL: jump target the program rewrites, fetched from program RAM */
+            fprintf(o, "uint32_t %s = (uint32_t)ngl_ram[ngl_mirror(0x%06Xu)] << 24 | (uint32_t)ngl_ram[ngl_mirror(0x%06Xu)] << 16 | (uint32_t)ngl_ram[ngl_mirror(0x%06Xu)] << 8 | ngl_ram[ngl_mirror(0x%06Xu)]; ",
+                    var, e->imm_at, e->imm_at + 1, e->imm_at + 2, e->imm_at + 3);
+            break;
+        }
+        fprintf(o, "uint32_t %s = 0x%08Xu; ", var, e->value); break;
     case EA_PCD16: fprintf(o, "uint32_t %s = 0x%08Xu + ng_pc_hi; ", var, e->value); break;   /* NGL: PC-relative with upper byte */
     case EA_PCIDX:
         xreg_expr(x, sizeof(x), e);
@@ -63,7 +69,15 @@ static void ea_read(FILE *o, const ea_t *e, int size, const char *var, const cha
     switch (e->mode) {
     case EA_DN: fprintf(o, "%s %s = (%s)CPU.d[%d]; ", t, var, t, e->reg); return;
     case EA_AN: fprintf(o, "%s %s = (%s)CPU.a[%d]; ", t, var, t, e->reg); return;
-    case EA_IMM: fprintf(o, "%s %s = (%s)0x%Xu; ", t, var, t, e->value); return;
+    case EA_IMM:
+        if (e->patched) {           /* NGL: self-modified immediate, read without a bus cycle (it is fetched) */
+            uint32_t at = e->imm_at + (size == 1 ? 1u : 0u);
+            if (size == 1) fprintf(o, "%s %s = ngl_ram[ngl_mirror(0x%06Xu)]; ", t, var, at);
+            else if (size == 2) fprintf(o, "%s %s = (%s)(ngl_ram[ngl_mirror(0x%06Xu)] << 8 | ngl_ram[ngl_mirror(0x%06Xu)]); ", t, var, t, at, at + 1);
+            else fprintf(o, "%s %s = (uint32_t)ngl_ram[ngl_mirror(0x%06Xu)] << 24 | (uint32_t)ngl_ram[ngl_mirror(0x%06Xu)] << 16 | (uint32_t)ngl_ram[ngl_mirror(0x%06Xu)] << 8 | ngl_ram[ngl_mirror(0x%06Xu)]; ", t, var, at, at + 1, at + 2, at + 3);
+            return;
+        }
+        fprintf(o, "%s %s = (%s)0x%Xu; ", t, var, t, e->value); return;
     default:
         ea_addr(o, e, size, avar);
         fprintf(o, "%s %s = ng_r%d(%s); ", t, var, bits(size), avar);
@@ -180,6 +194,16 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
             fprintf(o, "ng_w16(ad + 2, (uint16_t)v); ng_w16(ad, (uint16_t)(v >> 16)); ");
         } else {
             ea_write(o, &in->dst, sz, "v", "ad");
+#ifdef NGL_STATIC_CALLBACKS
+            int offset = rc_callback_offset(in);
+            if (offset >= 0) {
+                const char *field = sz == 4 ? "pointer" : in->src.value == 0x4E71 ? "skip" : "branch";
+                if (sz == 4)
+                    fprintf(o, "ngl_bind_pointer(ad, %d, v, 0x%06Xu, %s); ", offset, in->addr,
+                            in->src.mode == EA_IND ? "as & 0xFFFFFFu" : "0xFFFFFFFFu");
+                else fprintf(o, "ngl_bind_%s(ad, %d, v, 0x%06Xu); ", field, offset, in->addr);
+            }
+#endif
         }
         break;
     case OP_MOVEA:

@@ -30,9 +30,14 @@ void st_fail(ngstate_t *s);               /* the data does not fit: abort the lo
 
 /* module hooks */
 void recomp_state(ngstate_t *s);
+#ifdef NGL_STATIC_CALLBACKS
+#define NGL_CALLBACK_TAG 0x3542434eu  /* NCB5 */
+void recomp_callback_state(ngstate_t *s, bool present);
+#endif
 void recomp_state_loaded(void);           /* after everything else is restored: rebuild the dispatch tables */
 void sound_state(ngstate_t *s);
 void sound_state_tail(ngstate_t *s);
+void sound_z80_aot_state(ngstate_t *s);
 void hle_state(ngstate_t *s);
 void hle_state_tail(ngstate_t *s);
 void cd_dma_state_tail(ngstate_t *s);

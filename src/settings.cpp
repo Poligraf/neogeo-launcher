@@ -189,6 +189,9 @@ Settings load_settings()
         else if (k == "fullscreen") s.fullscreen = i != 0;
         else if (k == "exclusive_fullscreen") s.exclusive_fullscreen = i != 0;
         else if (k == "auto_load_state") s.auto_load_state = i != 0;
+        else if (k == "auto_check_updates") s.auto_check_updates = i != 0;
+        else if (k == "auto_install_updates") s.auto_install_updates = i != 0;
+        else if (k == "auto_retranslate") s.auto_retranslate = i != 0;
         else if (k == "text_size") s.text_size = std::clamp(i, 0, 2);
         else if (k == "region") s.region = std::clamp(i, 0, 2);
         else if (k == "mvs") s.mvs = i != 0;
@@ -221,6 +224,9 @@ void save_settings(const Settings &s)
     t += buf;
     t += "exclusive_fullscreen=" + std::to_string(s.exclusive_fullscreen) + "\n";
     t += "auto_load_state=" + std::to_string(s.auto_load_state) + "\n";
+    t += "auto_check_updates=" + std::to_string(s.auto_check_updates) + "\n";
+    t += "auto_install_updates=" + std::to_string(s.auto_install_updates) + "\n";
+    t += "auto_retranslate=" + std::to_string(s.auto_retranslate) + "\n";
     t += "fullscreen_integer_scale=" + std::to_string(s.fullscreen_integer_scale) + "\n";
     t += "picture_width=" + std::to_string(s.picture_width) + "\n";
     t += "frame_rate=" + std::to_string(s.frame_rate) + "\n";
@@ -321,6 +327,21 @@ void save_play_stats(const std::string &name, const PlayStats &ps)
     char buf[96];
     snprintf(buf, sizeof buf, "seconds=%lld\nlast_played=%lld\n", ps.seconds, ps.last_played);
     write_atomic(data_dir() + "/stats/" + name + ".ini", buf);
+}
+
+bool load_picture_uses_edges(const std::string &name)
+{
+    bool edges = false;
+    read_kv(data_dir() + "/picture/" + name + ".ini", [&](const std::string &k, const std::string &v) {
+        if (k == "uses_edges") edges = v == "1";
+    });
+    return edges;
+}
+
+void save_picture_uses_edges(const std::string &name)
+{
+    make_dirs(data_dir() + "/picture");
+    write_atomic(data_dir() + "/picture/" + name + ".ini", "uses_edges=1\n");
 }
 
 } // namespace ngl

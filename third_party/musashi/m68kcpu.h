@@ -1649,10 +1649,12 @@ static inline void m68ki_set_sr_noint_nosp(uint value)
 }
 
 /* Set the status register and check for interrupts */
+extern int ngl_irq_delay_on, ngl_irq_delay;
 static inline void m68ki_set_sr(uint value)
 {
 	m68ki_set_sr_noint(value);
-	m68ki_check_interrupts();
+	if (ngl_irq_delay_on && !CPU_STOPPED) ngl_irq_delay = 2;	/* NGL: taken after the next instruction */
+	else m68ki_check_interrupts();
 }
 
 

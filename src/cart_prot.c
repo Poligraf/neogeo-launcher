@@ -339,7 +339,10 @@ static void pvc_ram_written(int offset)
 }
 
 /* ---------- game table (cartridge classes cmc/sma/pcm2/pvc/kof2k2 in MAME) ----------------------- */
-typedef struct { const char *set; int cmc50, key, fixbank, sma, k2, pcm2dec, pcm2swap, pvc, bigfix; } ProtGame;
+typedef struct { const char *set; int cmc50, key, fixbank, sma, k2, pcm2dec, pcm2swap, pvc, bigfix, fix128, cartram; } ProtGame;
+/* fix128: a CMC50 set with a 128 KiB FIX region (MAME "cslot1:fixed" 0x20000: Jockey Grand Prix).
+   cartram: 8 KiB of battery-backed RAM on the board at $200000-$201FFF (MAME neogeo_cmc_jockeygp_cart_device,
+   NEOGEO_JOCKEYGP: ram_r/ram_w). It starts zeroed and is kept in save states, like the MVS backup RAM. */
 /* bigfix: a CMC42 set with the larger, banked character set (512 KiB FIX cut from the C-ROM end; CMC50 sets
    always have it). Clones are listed when MAME gives them the same cartridge class as their parent
    (cartslot_fixed in neogeo.cpp); clones with their own class (garouh, mslug3a, kof2003h, kf2k2pls) are not.
@@ -390,7 +393,10 @@ static const ProtGame games[] = {
     { "mslug5h",    1, 0x19, 3, SMA_NONE,    K2_NONE,     0,  2, PVC_MSLUG5 },
     { "svc",        1, 0x57, 2, SMA_NONE,    K2_NONE,     0,  3, PVC_SVC },
     { "kof2003",    1, 0x9d, 2, SMA_NONE,    K2_NONE,     0,  5, PVC_KOF2003 },
+    { "jockeygp",   1, 0xac, 1, SMA_NONE,    K2_NONE,     0, -1, PVC_NONE, 0, 1, 1 },
+    { "jockeygpa",  1, 0xac, 1, SMA_NONE,    K2_NONE,     0, -1, PVC_NONE, 0, 1, 1 },
 };
+static uint16_t cart_ram[0x1000];
 static const ProtGame *pg;
 int cart_fix_banktype;
 static uint16_t kof98_default[2];
@@ -453,6 +459,7 @@ void cart_prot_load(const char *set, bool decrypted)
     for (size_t i = 0; i < sizeof games / sizeof *games; i++) if (!strcasecmp(games[i].set, set)) pg = &games[i];
     if (pg) {
         prot = P_TABLE; sma = pg->sma; cart_fix_banktype = pg->fixbank;
+        memset(cart_ram, 0, sizeof cart_ram);
         pvc = pg->pvc;
         if (decrypted) {
             /* the decrypted M1 of a CMC50 set is 512 KiB (MAME "audiocrypt"), zero after the program; .neo files
@@ -463,6 +470,21 @@ void cart_prot_load(const char *set, bool decrypted)
                 free(ng->m1); ng->m1 = m; ng->m1_size = 0x80000;
             }
             if (sma) ng->prom_size = 0x900000;
+            /* the FIX data from the C-ROM end like for a ZIP set: a decrypted C-ROM holds it in the same place,
+               while the S part of a .neo can hold just one bank or other data (issue #48, KOF 2001 from
+               NeoBuilder: garbled FIX layer; on 21 local files the S part was always a piece of this data) */
+            uint32_t fs = !pg->fix128 && (pg->cmc50 || pg->bigfix) ? 0x80000 : 0x20000;
+            if (ng->crom && ng->crom_size >= fs) {
+                static uint8_t derived[0x80000];
+                cmc_sfix_decrypt(ng->crom, ng->crom_size, derived, fs);
+                bool used = false;
+                for (uint32_t i = fs - 0x20000; i < fs && !used; i++) used = derived[i] != 0;
+                if (used) {
+                    memset(ng->fix, 0, sizeof ng->fix);
+                    memcpy(ng->fix, derived, fs);
+                    ng->fix_size = fs;
+                }
+            }
             port_log("cart: %s (decrypted data%s%s)\n", set, sma ? ", SMA" : "", pvc ? ", PVC" : "");
             return;
         }
@@ -475,7 +497,7 @@ void cart_prot_load(const char *set, bool decrypted)
         cmc_gfx_decrypt(ng->crom, ng->crom_size, pg->key);
         /* size of the FIX data cut from the end of the C-ROM: 512 KiB on all CMC50 sets and on the CMC42 sets
            with the larger, banked character set (bigfix: Garou, Metal Slug 3: their HUD uses FIX banks 0-2) */
-        uint32_t fs = pg->cmc50 || pg->bigfix ? 0x80000 : 0x20000;
+        uint32_t fs = !pg->fix128 && (pg->cmc50 || pg->bigfix) ? 0x80000 : 0x20000;
         memset(ng->fix, 0, sizeof ng->fix);
         cmc_sfix_decrypt(ng->crom, ng->crom_size, ng->fix, fs);
         ng->fix_size = fs;
@@ -507,10 +529,34 @@ void cart_prot_reset(void)
     if (prot == P_KOF98) kof98_overlay(kof98_default[0], kof98_default[1]);
 }
 
+static void add_media_bank(uint32_t *offsets, size_t *count, uint32_t offset)
+{
+    if (offset >= ng->prom_size) return;
+    for (size_t i = 0; i < *count; i++)
+        if (offsets[i] == offset) return;
+    offsets[(*count)++] = offset;
+}
+
+size_t cart_media_banks(uint32_t offsets[CART_MAX_MEDIA_BANKS])
+{
+    /* PVC: the window can start at any byte offset ($2FFFF0/$2FFFF2), but code runs from the 1 MiB banks the
+       program selects with constants (Metal Slug 5 $00025A: move.w (n+1)<<12,$2FFFF2; move.w #0,$2FFFF0);
+       the other offsets serve data reads (KOF 2003 and SVC select hundreds while drawing). The strict mode
+       stops if code ever runs in a window without a module. */
+    size_t count = 0;
+    for (unsigned selector = 0; selector < 8; selector++)
+        add_media_bank(offsets, &count, cart_standard_bank_base(selector));
+    if (sma)
+        for (unsigned selector = 0; selector <= UINT16_MAX; selector++)
+            add_media_bank(offsets, &count, sma_bank_base((uint16_t)selector));
+    return count;
+}
+
 /* ---------- runtime ------------------------------------------------------------------------- */
 /* word accesses to the cartridge from $200000; true = served by the protection */
 bool cart_prot_read16(uint32_t a, uint16_t *v)
 {
+    if (pg && pg->cartram && a < 0x202000) { *v = cart_ram[(a - 0x200000) >> 1]; return true; }
     if (pvc && a >= 0x2FE000) { *v = pvc_ram[(a - 0x2FE000) >> 1]; return true; }
     if (sma) {
         if (a == 0x2FE446 && sma != SMA_NONE) { *v = 0x9A37; return true; }
@@ -534,6 +580,11 @@ bool cart_prot_read16(uint32_t a, uint16_t *v)
 
 bool cart_prot_write8(uint32_t a, uint8_t v)     /* byte accesses (PVC RAM with mask like COMBINE_DATA) */
 {
+    if (pg && pg->cartram && a < 0x202000) {
+        uint16_t *w = &cart_ram[(a - 0x200000) >> 1];
+        *w = (a & 1) ? (uint16_t)((*w & 0xff00) | v) : (uint16_t)((*w & 0x00ff) | v << 8);
+        return true;
+    }
     if (pvc && a >= 0x2FE000) {
         int o = (int)((a - 0x2FE000) >> 1);
         pvc_ram[o] = (a & 1) ? (uint16_t)((pvc_ram[o] & 0xff00) | v) : (uint16_t)((pvc_ram[o] & 0x00ff) | v << 8);
@@ -545,6 +596,7 @@ bool cart_prot_write8(uint32_t a, uint8_t v)     /* byte accesses (PVC RAM with 
 
 bool cart_prot_write16(uint32_t a, uint16_t v)
 {
+    if (pg && pg->cartram && a < 0x202000) { cart_ram[(a - 0x200000) >> 1] = v; return true; }
     if (pvc && a >= 0x2FE000) { int o = (int)((a - 0x2FE000) >> 1); pvc_ram[o] = v; pvc_ram_written(o); return true; }
     if (sma) {
         uint32_t reg = sma == SMA_KOF99 ? 0x2FFFF0 : sma == SMA_GAROU ? 0x2FFFC0 : sma == SMA_MSLUG3 ? 0x2FFFE4 : 0x2FFFEC;
@@ -573,4 +625,5 @@ void cart_prot_state(ngstate_t *s)
     ST_IO(s, mslugx_counter);
     ST_IO(s, sma_rng);
     ST_IO(s, pvc_ram);
+    if (pg && pg->cartram) ST_IO(s, cart_ram);   /* only for these boards: other states keep their layout */
 }

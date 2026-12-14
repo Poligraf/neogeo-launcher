@@ -73,13 +73,29 @@ static inline uint16_t ng_r16(uint32_t a) {
     return bus_read16(a);
 }
 static inline uint32_t ng_r32(uint32_t a) { return (uint32_t)ng_r16(a) << 16 | ng_r16(a + 2); }
+#ifdef NGL_STATIC_CALLBACKS
+#ifdef NGL_HOST_TABLE
+extern uint8_t *ngl_p_callback_pages;
+#define ngl_callback_pages (ngl_p_callback_pages)
+#else
+extern uint8_t ngl_callback_pages[32];
+#endif
+void ngl_callback_invalidate(uint32_t address);
+void ngl_bind_pointer(uint32_t address, unsigned offset, uint32_t value, uint32_t writer, uint32_t source);
+void ngl_bind_skip(uint32_t address, unsigned offset, uint32_t value, uint32_t writer);
+void ngl_bind_branch(uint32_t address, unsigned offset, uint32_t value, uint32_t writer);
+#endif
 static inline void ng_w8(uint32_t a, uint8_t v) {
     a &= 0xFFFFFF;
     ng_cycles += NGL_WZD(a);
     if (ngl_verify) ngl_verify_write(a, 1, v);
     if (a < 0x200000) {
         if (ngl_cart) { if (a < 0x100000) return; a = 0x100000 | (a & 0xFFFF); }
-        if (ngl_code_page[a >> 16]) ngl_code_write(a); ngl_ram[a] = v;
+#ifdef NGL_STATIC_CALLBACKS
+        if (ngl_callback_pages[a >> 16]) ngl_callback_invalidate(a);
+#endif
+        if (ngl_code_page[a >> 16]) ngl_code_write(a);
+        ngl_ram[a] = v;
     }
     else if (!ngl_verify) bus_write8(a, v);
 }
@@ -89,7 +105,11 @@ static inline void ng_w16(uint32_t a, uint16_t v) {
     if (ngl_verify) ngl_verify_write(a, 2, v);
     if (a < 0x200000) {
         if (ngl_cart) { if (a < 0x100000) return; a = 0x100000 | (a & 0xFFFF); }
-        if (ngl_code_page[a >> 16]) ngl_code_write(a); ngl_ram[a] = (uint8_t)(v >> 8); ngl_ram[a + 1] = (uint8_t)v;
+#ifdef NGL_STATIC_CALLBACKS
+        if (ngl_callback_pages[a >> 16]) ngl_callback_invalidate(a);
+#endif
+        if (ngl_code_page[a >> 16]) ngl_code_write(a);
+        ngl_ram[a] = (uint8_t)(v >> 8); ngl_ram[a + 1] = (uint8_t)v;
     }
     else if (!ngl_verify) bus_write16(a, v);
 }
