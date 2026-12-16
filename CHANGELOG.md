@@ -4,7 +4,7 @@ The version is kept in `VERSION`, raised for every release and shown in the libr
 `neogeo-launcher --version`. Release tags are `v<version>`; the AppImage is named
 `NeoGeoLauncher-<version>-x86_64.AppImage`.
 
-## Unreleased
+## 0.20 – 2026-12-16
 
 - Run-ahead: games can react 1 or 2 frames earlier to input. Rewind: hold R or the right stick button to go
   back in time. Both are off by default.
@@ -14,9 +14,9 @@ The version is kept in `VERSION`, raised for every release and shown in the libr
   game or joins one by the host's address. Two players, up to four on the four-player board. Everyone plays with
   the host's game settings. Two players can also connect by exchanging codes, without port forwarding. Uses
   GekkoNet and libjuice. Please open an issue if something goes wrong.
-- The King of Fighters '98 to 2002 and SVC Chaos no longer return to the library in arcade mode (MVS). The
-  translation now finds the code these games decode into RAM (#54).
-- Art of Fighting resumes from pause again. The BIOS start and select state is kept as on the hardware (#56).
+- Games that decode code into RAM in arcade mode (MVS) no longer return to the library. The translation now
+  finds that code (#54).
+- Games that read the BIOS start and select state resume from pause again (#56).
 - Cartridge sets packed as `.7z` are supported, as well as `neogeo.7z` and `aes.7z`.
 - On GNOME (Wayland) the launcher could start without showing its window. It no longer waits for the
   desktop's accessibility service.
