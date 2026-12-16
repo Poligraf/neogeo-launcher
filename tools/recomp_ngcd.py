@@ -34,7 +34,9 @@ def _bin_dir():
         if os.path.exists(os.path.join(d, 'neogeo-launcher' + EXE)): return d
     return os.path.normpath(os.path.join(ROOT, '..', '..', 'bin'))
 BIN = _bin_dir()
-LAUNCHER = os.path.join(BIN, 'neogeo-launcher' + EXE)
+# the running launcher passes its own path: after an update the Windows EXE is named NeoGeoLauncher-<version>.exe
+LAUNCHER = os.environ.get('NGL_LAUNCHER') or os.path.join(BIN, 'neogeo-launcher' + EXE)
+if not os.path.exists(LAUNCHER): LAUNCHER = os.path.join(BIN, 'neogeo-launcher' + EXE)
 WAIT_FLAGS = []                                  # -DNGL_WAIT_... of the set (main)
 RECOMP = os.path.join(BIN, 'm68krecomp' + EXE)
 # ccache: do not recompile unchanged generated C files (same object files, just faster); NGL_NO_CCACHE=1

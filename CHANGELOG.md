@@ -4,6 +4,11 @@ The version is kept in `VERSION`, raised for every release and shown in the libr
 `neogeo-launcher --version`. Release tags are `v<version>`; the AppImage is named
 `NeoGeoLauncher-<version>-x86_64.AppImage`.
 
+## 0.20.1 – 2026-12-16
+
+- On Windows, games can be translated again after an update renamed the launcher to `NeoGeoLauncher-<version>.exe`
+  (issue #58).
+
 ## 0.20 – 2026-12-16
 
 - Run-ahead: games can react 1 or 2 frames earlier to input. Rewind: hold R or the right stick button to go

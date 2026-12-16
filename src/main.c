@@ -318,6 +318,7 @@ const char **ngl_translator_argv(const char *disc, bool learn, const char *board
     }
     if (!buf[1][0]) return NULL;
     plat_setenv("NGL_BIN_DIR", ed);  /* use the matching launcher and translator in out-of-tree builds */
+    plat_setenv("NGL_LAUNCHER", plat_exe_path());  /* the updater may have renamed the EXE (NeoGeoLauncher-<x>.exe) */
 #ifdef _WIN32
     snprintf(buf[0], 1100, "%s/python/python.exe", ed);
 #else
