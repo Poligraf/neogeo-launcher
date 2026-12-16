@@ -15,6 +15,7 @@
 #include <neogeorecomp/neogeo.h>
 #include "platform.h"
 #include "rt/ngl_host.h"
+#include "irq_sample.h"
 #include <sys/stat.h>
 int  ngl_mus_stopped(void);
 void ngl_mus_set_stopped(int s);
@@ -25,9 +26,8 @@ void ngl_mus_reset_bridge(void);
 uint8_t *ngl_ram;
 uint8_t ngl_code_page[32];
 
-#ifdef NGL_STATIC_CALLBACKS
 static uint64_t callback_map_version = 1;
-#endif
+static size_t lib_edges;              /* callback edges of the loaded game library (savestate record) */
 static ng_func_t *fnmap;              /* per word address in the 2 MiB RAM */
 /* Cartridge (SYS_AES): P-ROM banks in the window $200000-$2FFFFF. Every bank base seen at runtime is reported
  * once like a loaded program file ("BANKn" when MiB-aligned, otherwise "BANKX<base>", SMA/PVC) and gets its
@@ -52,15 +52,11 @@ static int reset_deficit;             /* cycles charged on the first line after 
 
 /* statistics */
 static uint64_t st_native_calls, st_fallback_slices, st_fallback_cycles, st_native_cycles;
-static uint64_t st_ram_cycles, st_fallback_steps;
+static uint64_t st_fallback_steps;
 #ifndef NGL_AOT_ONLY_68K
 static uint32_t miss_pc[4096];
 #endif
 static int nmiss;
-static uint64_t st_trampolines;       /* individual instructions executed by ram_stub */
-#ifndef NGL_STATIC_CALLBACKS
-static bool trace_ram_stubs;
-#endif
 static FILE *profile;
 static char export_dir[512];
 
@@ -168,6 +164,7 @@ typedef struct { uint8_t kind; char name[23]; uint32_t addr, size, hash; } ActEv
 #define ACT_MAX 2048
 static ActEvent act_log[ACT_MAX];
 static int nact;
+static bool maps_same;   /* rollback load: the restored activation log equals the current one */
 static bool replaying;
 
 static void act_add(int kind, const char *name, uint32_t addr, uint32_t size, uint32_t hash)
@@ -194,9 +191,7 @@ void ngl_code_write(uint32_t a)
 {
     a &= 0x1FFFFF;
     if (!fnmap || !code_bit(a)) return;
-#ifdef NGL_STATIC_CALLBACKS
     callback_map_version++;
-#endif
     st_code_writes++;
     /* instruction start: in exact mode every translated instruction has an entry */
     uint32_t s = a & ~1u; ng_func_t fn = NULL;
@@ -254,49 +249,6 @@ static uint64_t st_bad_dispatch;
 static uint32_t last_native;
 static int bad_dispatch_flag;
 
-#ifndef NGL_STATIC_CALLBACKS
-/* Simple untranslated instructions in RAM: jump vectors and stubs that games build at run time (Sengoku 2
- * $10D894: jmp abs.l; ADK games: hooks $10E900 = rts, $10EA00 = rte and stubs "jsr abs.l; nop x3; jmp abs.l"
- * at $1060E6 relative to a player object, World Heroes 2 $01BABE; verified with a runtime watch). The strict
- * mode allows only the opcodes the program writes as constants (ngl_ram_ops of the game library, found by
- * tools/recomp_ngcd.py); a target still needs a translated entry. Cycles like Musashi (68000): nop 4, rts 16,
- * rte 20, jmp (xxx).L 12, jsr (xxx).L 20. Odd targets and rte in user mode are not handled here. */
-static int lib_ram_ops;
-static bool ram_stub(uint32_t pc, int mask)
-{
-    if ((pc & 1) || pc >= 0x200000 || (ngl_cart && (pc < 0x100000 || pc >= 0x110000))) return false;
-    uint16_t op = (uint16_t)(ngl_ram[pc] << 8 | ngl_ram[pc + 1]);
-    uint32_t t = 0;
-    if (op == 0x4EF9 || op == 0x4EB9) {
-        if (pc + 6 > (ngl_cart ? 0x110000 : 0x200000)) return false;
-        t = (uint32_t)ngl_ram[pc + 2] << 24 | (uint32_t)ngl_ram[pc + 3] << 16 |
-                 (uint32_t)ngl_ram[pc + 4] << 8 | ngl_ram[pc + 5];   /* full value like Musashi */
-    }
-    int c = 0;
-    if (!(mask & 1) && op == 0x4E71) op = 0;
-    if (!(mask & 2) && op == 0x4EF9) op = 0;
-    if (!(mask & 4) && op == 0x4EB9) op = 0;
-    if (!(mask & 8) && op == 0x4E75) op = 0;
-    if (!(mask & 16) && op == 0x4E73) op = 0;
-    if (op == 0x4E71) { CPU.pc = (pc + 2) | ng_pc_hi; c = 4; }
-    else if (op == 0x4EF9 && !(t & 1)) { CPU.pc = t; c = 12; }
-    else if (op == 0x4EB9 && !(t & 1)) { ng_push32((pc + 6) | ng_pc_hi); CPU.pc = t; c = 20; }
-    else if (op == 0x4E75) { CPU.pc = ng_pop32(); c = 16; }
-    else if (op == 0x4E73 && CPU.s) { uint16_t sr = ng_pop16(); CPU.pc = ng_pop32(); ng_set_sr(sr); c = 20; }
-    if (!c) return false;
-    c += op == 0x4E71 ? NGL_WZD(pc) : NGL_WZD(CPU.pc) + NGL_WZD(CPU.pc + 2)   /* wait states: */
-         + (op == 0x4EF9 || op == 0x4EB9 ? NGL_WZD(pc) : 0);             /* fetch / refill (m68kcpu.c) */
-    /* An odd return target reaches the dispatcher on the next iteration. */
-    ng_cycles += c;
-    st_ram_cycles += (uint64_t)c;
-    st_trampolines++;
-    if (trace_ram_stubs)
-        port_log("RAM stub: frame=%llu pc=%06x op=%04x target=%08x origin=%06x cycles=%d\n",
-                 (unsigned long long)ng->frame, pc, (unsigned)op, CPU.pc, last_native, c);
-    return true;
-}
-
-#endif
 
 static void strict_stop(uint32_t pc, const char *reason)
 {
@@ -366,13 +318,11 @@ bool recomp_load_library(const char *path)
                              &ngl_ram, ngl_code_page, &ngl_verify, &ngl_cart, bus_read8, bus_read16, bus_write8,
                              bus_write16, ngl_code_write, ngl_verify_write, ngl_verify_io, ng_set_sr, ng_exception,
                              ng_bad_dispatch };
-#ifdef NGL_STATIC_CALLBACKS
         host.callback_pages = ngl_callback_pages;
         host.callback_invalidate = ngl_callback_invalidate;
         host.bind_pointer = ngl_bind_pointer;
         host.bind_skip = ngl_bind_skip;
         host.bind_branch = ngl_bind_branch;
-#endif
         if (bind(&host)) {
             snprintf(load_error, sizeof load_error, "game library built for another launcher version");
             port_log("recomp: %s was built for another launcher version\n", path);
@@ -388,12 +338,6 @@ bool recomp_load_library(const char *path)
 #endif
     const ngl_module_t *m = lib_sym(lib, "ngl_modules");
     const int *n = lib_sym(lib, "ngl_nmodules");
-#ifndef NGL_STATIC_CALLBACKS
-    const int *ops = lib_sym(lib, "ngl_ram_ops");   /* stub opcodes the program stores (older libraries: none) */
-    lib_ram_ops = ops ? *ops : 0;
-    const char *trace_stubs = getenv("NGL_TRACE_RAM_STUBS");
-    trace_ram_stubs = trace_stubs && !strcmp(trace_stubs, "1");
-#endif
     if (!m || !n) {
         snprintf(load_error, sizeof load_error, "game library contains no modules");
         port_log("recomp: %s contains no modules\n", path);
@@ -402,9 +346,9 @@ bool recomp_load_library(const char *path)
     /* static Z80 table of the cartridge (tools/recomp_z80.py), if the library has one */
     sound_set_z80_game((const Z80GameTable *)lib_sym(lib, "ngl_z80_game"));
     modules = m; nmodules = *n;
-#ifdef NGL_STATIC_CALLBACKS
+    lib_edges = 0;
+    for (int i = 0; i < nmodules; i++) lib_edges += *m[i].edge_count;
     callback_map_version++;
-#endif
     fnmap = calloc(0x100000, sizeof *fnmap);
     int with_ranges = 0;
     for (int i = 0; i < nmodules && i < 256; i++) {
@@ -420,7 +364,7 @@ bool recomp_load_library(const char *path)
         port_log("recomp: %d of %d modules without code ranges (old library) - writes into code are not detected there\n",
                  nmodules - with_ranges, nmodules);
     enabled = true;
-    port_log("recomp: %d module(s) from %s\n", nmodules, path);
+    port_log("recomp: %d module(s) from %s, %zu callback edges\n", nmodules, path, lib_edges);
     return true;
 }
 
@@ -433,10 +377,8 @@ void recomp_open_profile(const char *path)
 
 static bool activate_file(const char *name, uint32_t offset, uint32_t size, uint32_t h);
 
-#ifdef NGL_STATIC_CALLBACKS
 static inline ng_func_t lookup(uint32_t pc);
 #include "static_callbacks.h"
-#endif
 
 /* Called by the HLE after every program file load. */
 void recomp_on_load(const char *name, uint32_t offset, const uint8_t *data, size_t size)
@@ -452,9 +394,7 @@ void recomp_on_load(const char *name, uint32_t offset, const uint8_t *data, size
         if (f) { fwrite(data, 1, size, f); fclose(f); }
     }
     bool bank = ngl_cart && offset == 0x200000 && !strncmp(name, "BANK", 4);
-#ifdef NGL_STATIC_CALLBACKS
     if (!bank) invalidate_loaded_callbacks(offset, size);
-#endif
     if (!bank) act_add(0, name, offset, (uint32_t)size, recomp_hash(data, size));
     if (!enabled) return;
     if (bank) {   /* P-ROM bank: own table */
@@ -482,9 +422,7 @@ void recomp_on_load(const char *name, uint32_t offset, const uint8_t *data, size
 /* a program file is now at offset: clear the range and activate the matching module, if any */
 static bool activate_file(const char *name, uint32_t offset, uint32_t size, uint32_t h)
 {
-#ifdef NGL_STATIC_CALLBACKS
     callback_map_version++;
-#endif
     for (uint32_t a = offset & ~1u; a < offset + size && a < 0x200000; a += 2) fnmap[a >> 1] = NULL;
     for (uint32_t a = offset; a < offset + size && a < 0x200000; a++) set_code_bit(a, false);
     /* by name first; else a module with the same bytes under another file name (Shinsetsu Samurai Spirits:
@@ -631,9 +569,7 @@ static bool try_ram_modules(uint32_t pc)
             for (uint32_t a = mod_ranges[i][k][0]; a < mod_ranges[i][k][1] && same; a++, b++)
                 same = ngl_ram[a & 0x1FFFFF] == *b;
         if (!same) continue;
-#ifdef NGL_STATIC_CALLBACKS
         callback_map_version++;
-#endif
         for (size_t k = 0; k < *m->count; k++)
             if (m->table[k].addr < 0x200000) fnmap[m->table[k].addr >> 1] = m->table[k].fn;
         for (size_t k = 0; k < mod_nranges[i]; k++)
@@ -670,34 +606,46 @@ static void ram_snapshot(uint32_t pc)
     if (profile) fprintf(profile, "RAMCODE %06x %08x\n", pc, h);
 }
 
-/* Interrupt latency after an SR write (MOVE/ANDI/ORI/EORI to SR, RTE): an interrupt the write unmasks is taken
- * only after the next instruction (EXPERIMENT for issue #47, NGL_IRQ_DELAY=0 turns it off). irq_hold: the
- * previous instruction wrote SR, run one more before accepting. */
-int ngl_irq_delay_on = 1;
-static int irq_hold;
-__attribute__((constructor)) static void irq_delay_init(void)
+/* Interrupt sampling as in fx68k (tools/fx68k_sim): the 68000 takes an interrupt at the end of an
+ * instruction only if IPL was valid CPU.lead cycles before that end (set by the translated code at each
+ * exit; 255 = control flow: 6 plus the wait of the refill at the target). irq_valid_at holds per level the
+ * cycle from which the LSPC drives IPL (recomp_irq_at). A pending level that is not yet visible lets one more
+ * instruction run (irq_recheck). In STOP the 68000 samples every 4 cycles from 2 cycles before the end of
+ * STOP and starts the exception 6 cycles after the sample. */
+static int64_t irq_valid_at[8];
+static int64_t stop_end = -1;              /* end of the STOP instruction, -1 = not stopped */
+static int irq_recheck;
+void recomp_irq_at(int lvl, int pos)
 {
-    const char *e = getenv("NGL_IRQ_DELAY");
-    if (e) ngl_irq_delay_on = atoi(e) != 0;
+    irq_valid_at[lvl & 7] = line_target - ngl_cyc_line + pos;
+    ng_next_event = 0;                     /* raised inside a routine: sample after each instruction */
+}
+void recomp_irq_reset_times(void) { for (int i = 0; i < 8; i++) irq_valid_at[i] = INT64_MIN / 2; stop_end = -1; }
+
+static void take_irq(int lvl)
+{
+    int wait = ngl_irq_wait_cycles((int)(ng_cycles - line_target) + ngl_cyc_line);   /* E clock sync */
+    scheduled_callback.entry = NULL;
+    ng_exception(ngl_irq_vector(lvl), CPU.pc | ng_pc_hi);
+    ng_pc_hi = CPU.pc & 0xFF000000u;           /* the vector determines the upper byte (usually 0) */
+    CPU.pc &= 0xFFFFFF;
+    ng_cycles += 10 + wait;                    /* interrupt acceptance: 44 cycles like fx68k
+                                                  (ng_exception counts 34) + E clock sync */
+    CPU.ipl = (uint8_t)lvl;
+    CPU.stopped = 0;
+    stop_end = -1;
 }
 
 /* interrupt acceptance at an instruction boundary (CPU.pc 24 bits, ng_pc_hi set) */
 static void accept_irq(void)
 {
-    int lvl = irq_level();
-    if (lvl && (lvl > CPU.ipl || lvl == 7)) {
-        int wait = ngl_irq_wait_cycles((int)(ng_cycles - line_target) + ngl_cyc_line);   /* E clock sync */
-#ifdef NGL_STATIC_CALLBACKS
-        scheduled_callback.entry = NULL;
-#endif
-        ng_exception(ngl_irq_vector(lvl), CPU.pc | ng_pc_hi);
-        ng_pc_hi = CPU.pc & 0xFF000000u;           /* the vector determines the upper byte (usually 0) */
-        CPU.pc &= 0xFFFFFF;
-        ng_cycles += 10 + wait;                    /* interrupt acceptance: 44 cycles like Musashi
-                                                      (ng_exception counts 34) + E clock sync */
-        CPU.ipl = (uint8_t)lvl;
-        CPU.stopped = 0;
-    }
+    irq_recheck = 0;
+    if (CPU.stopped) return;                   /* recomp_run_to: stop_irq_time */
+    stop_end = -1;
+    int lead = CPU.lead == 255 ? 6 + NGL_WZD(CPU.pc) : CPU.lead;
+    int lvl = irq_seen_at(ng->irq_pending, irq_valid_at, ng_cycles - lead);
+    if (lvl && (lvl > CPU.ipl || lvl == 7)) { take_irq(lvl); return; }
+    irq_recheck = irq_unseen(ng->irq_pending, CPU.ipl);   /* not yet seen: one more instruction */
 }
 
 /* run up to cycle pos of the current line (recomp_line_begin starts a line); the line may be split at events
@@ -711,28 +659,30 @@ int recomp_run_to(int pos)
          * contain it), routines and lookup work with 24 bits */
         ng_pc_hi = CPU.pc & 0xFF000000u;
         CPU.pc &= 0xFFFFFF;
-        if (sr_written && ngl_irq_delay_on) irq_hold = 1;
         sr_written = 0;
-        if (irq_hold && CPU.stopped) irq_hold = 0;    /* STOP: the interrupt wakes the CPU */
-        if (!irq_hold) accept_irq();
-        if (CPU.stopped) {                            /* STOP: wait out the rest of the time slice like
-                                                         Musashi */
-            CPU.pc |= ng_pc_hi;
-            ng_cycles = target;
-            break;
+        accept_irq();
+        if (CPU.stopped) {                            /* STOP: sample every 4 cycles (irq_stop_time) */
+            if (stop_end < 0) stop_end = ng_cycles;
+            int lvl = 0;
+            int64_t b = irq_stop_time(ng->irq_pending, CPU.ipl, irq_valid_at, stop_end, target, &lvl);
+            if (b >= 0) {                             /* then runs one instruction, as Musashi does */
+                if (b > ng_cycles) ng_cycles = b;
+                take_irq(lvl);
+            } else {
+                CPU.pc |= ng_pc_hi;
+                ng_cycles = target;
+                break;
+            }
         }
+        CPU.lead = 255;                               /* exits of translated code overwrite it */
         uint32_t pc = CPU.pc;                         /* 24 bits for lookup and routines */
         if (pc >= 0xC00000 && pc < 0xD00000) {        /* BIOS-HLE */
             hle_aot_instr_hook(pc);
             continue;                                  /* costs no cycles, as in the interpreter */
         }
         hle_aot_break_check(pc);
-#ifdef NGL_STATIC_CALLBACKS
         ng_func_t fn = take_transfer(&scheduled_callback, pc);
         if (!fn) fn = lookup(pc);
-#else
-        ng_func_t fn = lookup(pc);
-#endif
 #ifndef NGL_AOT_ONLY_68K
         if (fn && verify_enabled) {
             ng_cpu_t s0 = CPU;
@@ -814,8 +764,7 @@ int recomp_run_to(int pos)
 #endif
         if (fn) {
             int64_t c0 = ng_cycles;
-            ng_next_event = irq_hold ? 0 : target;   /* held: return after one instruction */
-            irq_hold = 0;
+            ng_next_event = irq_recheck ? 0 : target;
             bad_dispatch_flag = 0;
             last_native = pc;                       /* origin for the MISS diagnostics (routine it came from) */
             fn();
@@ -828,19 +777,10 @@ int recomp_run_to(int pos)
         }
         if (strict_68k) {
             if (try_ram_modules(pc)) continue;
-#ifdef NGL_STATIC_CALLBACKS
             if (run_callback(pc, &scheduled_callback)) continue;
-#else
-            if (pc < 0x200000 && ram_stub(pc, lib_ram_ops)) continue;
-#endif
             strict_stop(pc | ng_pc_hi, "missing AOT entry");
         }
 #ifndef NGL_AOT_ONLY_68K
-        if (!fn && pc < 0x200000) {
-            static int ram_mask = -1;                 /* diagnostics: NGL_RAMOPS=bit mask (1 nop,2 jmp,4 jsr,8 rts,16 rte) */
-            if (ram_mask < 0) { const char *e = getenv("NGL_RAMOPS"); ram_mask = e ? atoi(e) : 31; }
-            if (ram_stub(pc, ram_mask)) continue;
-        }
     fallback:
         if (try_ram_modules(pc)) continue;           /* copied code: RAM module */
         ram_snapshot(pc);
@@ -873,7 +813,6 @@ int recomp_run_to(int pos)
         st_fallback_cycles += (uint64_t)(done > 0 ? done : 4);
 #endif
     }
-    if (sr_written && ngl_irq_delay_on) { sr_written = 0; irq_hold = 1; }   /* next run: one instruction first */
     if (sr_written) {                                 /* the last instruction wrote SR: take what it unmasked */
         sr_written = 0;
         ng_pc_hi = CPU.pc & 0xFF000000u;
@@ -895,17 +834,13 @@ void recomp_stats(void)
     for (int k = 0; verify_enabled && k < 64 && cd_pc[k]; k++)
         if (cd_n[k] > 0) port_log("verify: cycle difference block %06x: %llu times, Musashi-native = %d\n", cd_pc[k], (unsigned long long)cd_n[k], cd_d[k]);
     if (!enabled && !profile) return;
-    double tot = (double)st_native_cycles + (double)st_ram_cycles + (double)st_fallback_cycles;
-#ifdef NGL_STATIC_CALLBACKS
-    tot += (double)cb_cycles;
-#endif
+    double tot = (double)st_native_cycles + (double)cb_cycles + (double)st_fallback_cycles;
     port_log("recomp: %llu native calls, %llu interpreter sections, %.6f%% of cycles AOT, %d fallback addresses\n",
              (unsigned long long)st_native_calls, (unsigned long long)st_fallback_slices,
              tot > 0 ? 100.0 * (double)st_native_cycles / tot : 0.0, nmiss);
-    port_log("recomp: 68000 cycles: AOT %llu, RAM stubs %llu, fallback %llu; fallback steps %llu\n",
-             (unsigned long long)st_native_cycles, (unsigned long long)st_ram_cycles,
+    port_log("recomp: 68000 cycles: AOT %llu, static callbacks %llu, fallback %llu; fallback steps %llu\n",
+             (unsigned long long)st_native_cycles, (unsigned long long)cb_cycles,
              (unsigned long long)st_fallback_cycles, (unsigned long long)st_fallback_steps);
-#ifdef NGL_STATIC_CALLBACKS
     port_log("Callback targets: %llu literal, %llu table, %llu linked, %llu deferred, %llu mapping checks\n",
              (unsigned long long)(cb_calls + cb_tails - cb_table), (unsigned long long)cb_table,
              (unsigned long long)cb_linked, (unsigned long long)(cb_calls + cb_tails - cb_linked),
@@ -913,11 +848,9 @@ void recomp_stats(void)
     port_log("Static callbacks: %llu calls, %llu skips, %llu tails, %llu cycles\n",
              (unsigned long long)cb_calls, (unsigned long long)cb_skips,
              (unsigned long long)cb_tails, (unsigned long long)cb_cycles);
-#endif
     if (st_code_writes) port_log("recomp: %llu writes into translated code, %llu invalidated routines\n",
                                  (unsigned long long)st_code_writes, (unsigned long long)st_invalidated);
     if (st_ram_activations) port_log("recomp: %llu activations of RAM modules\n", (unsigned long long)st_ram_activations);
-    port_log("recomp: %llu simple RAM instructions executed directly\n", (unsigned long long)st_trampolines);
     if (st_bad_dispatch) port_log("recomp: %llu invalid dispatches (address without an entry)\n", (unsigned long long)st_bad_dispatch);
     if (profile) fflush(profile);
 }
@@ -926,9 +859,7 @@ void recomp_add_cycles(int c) { ng_cycles += c; }
 void recomp_request_exit(void) { ng_next_event = 0; }   /* native routine returns after the instruction */
 void recomp_reset_68k(void)
 {
-#ifdef NGL_STATIC_CALLBACKS
     clear_callbacks();
-#endif
     /* RESET preserves the general registers and CCR, switches to the
        supervisor stack, clears trace and STOP, and masks interrupts. */
     ng_set_sr((ng_get_sr() & 0x1F) | 0x2700);
@@ -954,9 +885,7 @@ uint32_t cpu_debug_pc(void)
 
 void recomp_init(void)
 {
-#ifdef NGL_STATIC_CALLBACKS
     clear_callbacks();
-#endif
     ngl_ram = ng->ram;
     rt_ready = true;
 }
@@ -965,9 +894,7 @@ void recomp_init(void)
 void recomp_bank_changed(void)
 {
     if (!rt_ready || !ngl_cart) return;
-#ifdef NGL_STATIC_CALLBACKS
     callback_map_version++;
-#endif
     if (ng->prom_size <= 0x100000) { cur_tab = NULL; return; }   /* no bank area */
     uint32_t base = cart_bank_offset();
     if (base == cur_base) return;
@@ -991,30 +918,45 @@ void recomp_state(ngstate_t *s)
 {
     ST_IO(s, line_target);
     ST_IO(s, reset_deficit);
+    /* the IPL times are not saved: a pending interrupt counts as visible after loading (states are taken at
+       frame ends, long after the last raise), STOP samples from the load point */
+    if (!st_saving(s)) recomp_irq_reset_times();
     int n = nact;
     ST_IO(s, n);
     if (n < 0 || n > ACT_MAX) { st_fail(s); return; }
-    st_io(s, act_log, sizeof *act_log * (size_t)n);
+    maps_same = false;
+    if (!st_saving(s) && st_fast(s)) {
+        /* rollback: a few frames back the activation log is usually the same, and with it the maps */
+        static ActEvent tmp[ACT_MAX];
+        st_io(s, tmp, sizeof *act_log * (size_t)n);
+        maps_same = n == nact && !memcmp(tmp, act_log, sizeof *act_log * (size_t)n);
+        memcpy(act_log, tmp, sizeof *act_log * (size_t)n);
+    } else st_io(s, act_log, sizeof *act_log * (size_t)n);
     if (!st_saving(s)) nact = n;
 }
 
-#ifdef NGL_STATIC_CALLBACKS
 /* Optional record before the Z80 origin. Only producer metadata and data
  * values cross a save boundary. Never persist host pointers or page maps. */
 void recomp_callback_state(ngstate_t *s, bool present)
 {
     uint32_t count = 0, tag = NGL_CALLBACK_TAG;
     const unsigned capacity = sizeof callbacks / sizeof *callbacks;
+    /* A game library with callback edges always writes the record (also with no active binding), so a
+     * state without it comes from an older version whose RAM may hold bindings this launcher cannot
+     * know: such a state is refused instead of stopping later at an unbound callback. */
     if (st_saving(s)) {
         for (unsigned i = 0; i < capacity; i++) count += callbacks[i].valid != 0;
-        if (!count) return;
+        if (!count && !(enabled && lib_edges)) return;
     } else {
         clear_callbacks();
-        if (!present) return;
+        if (!present) {
+            if (enabled && lib_edges) st_fail_callbacks(s);
+            return;
+        }
     }
     ST_IO(s, tag);
     ST_IO(s, count);
-    if (tag != NGL_CALLBACK_TAG || !count || count > capacity) { st_fail(s); return; }
+    if (tag != NGL_CALLBACK_TAG || count > capacity) { st_fail(s); return; }
     for (unsigned i = 0; i < capacity; i++) {
         Callback *c = &callbacks[i];
         if (st_saving(s)) {
@@ -1071,27 +1013,26 @@ void recomp_callback_state(ngstate_t *s, bool present)
         ngl_callback_pages[c->base >> 16] = ngl_callback_pages[(c->base + 17) >> 16] = 1;
     }
 }
-#endif
 
 void recomp_state_loaded(void)
 {
     if (!enabled) return;
-#ifdef NGL_STATIC_CALLBACKS
     callback_map_version++;
-#endif
-    memset(fnmap, 0, 0x100000 * sizeof *fnmap);
-    memset(codebits, 0, sizeof codebits);
-    replaying = true;
-    for (int i = 0; i < nact; i++) {
-        const ActEvent *e = &act_log[i];
-        if (e->kind == 0) activate_file(e->name, e->addr, e->size, e->hash);
-        else ngl_code_write(e->addr);
+    if (!maps_same) {   /* the maps follow from the activation log: rebuild them unless it is unchanged */
+        memset(fnmap, 0, 0x100000 * sizeof *fnmap);
+        memset(codebits, 0, sizeof codebits);
+        replaying = true;
+        for (int i = 0; i < nact; i++) {
+            const ActEvent *e = &act_log[i];
+            if (e->kind == 0) activate_file(e->name, e->addr, e->size, e->hash);
+            else ngl_code_write(e->addr);
+        }
+        replaying = false;
+        code_pages_update();
     }
-    replaying = false;
-    code_pages_update();
+    maps_same = false;
     cur_base = 0xFFFFFFFF;                 /* re-select the bank table of the restored bank */
     recomp_bank_changed();
-#ifdef NGL_STATIC_CALLBACKS
     /* Rebind only complete pointer fields after the restored maps are active.
      * Host pointers are never part of a save file. */
     for (size_t i = 0; i < sizeof callbacks / sizeof *callbacks; i++) {
@@ -1103,5 +1044,4 @@ void recomp_state_loaded(void)
                 c->edge[slot] = resolve_edge(c->writer[w], w * 2, 0, c->target[slot], true);
         }
     }
-#endif
 }

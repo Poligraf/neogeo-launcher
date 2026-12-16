@@ -21,11 +21,10 @@
 #include "m68k.h"
 #endif
 #include "recomp_rt.h"
-#ifdef NGL_STATIC_CALLBACKS
 #include <neogeorecomp/bus.h>
-#endif
 #include "savestate.h"
 #include <string.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 /* diagnostics: NGL_WATCH=addr (RAM, word) logs reads/writes with PC */
@@ -67,10 +66,9 @@ int ngl_int_ack(int level)
 void cpu_update_irq(void)
 {
 #ifndef NGL_AOT_ONLY_68K
-    int lvl = 0;
-    for (int i = 3; i >= 1; i--)
-        if (ng->irq_pending & (1 << i)) { lvl = i; break; }
-    m68k_set_irq(lvl);
+    /* the level Musashi has seen (interrupt sampling, main.c); with translated code active the raw level */
+    int ngl_irq_level_for_musashi(void);
+    m68k_set_irq(ngl_irq_level_for_musashi());
 #endif
 }
 
@@ -243,12 +241,10 @@ uint8_t bus_read8(uint32_t a)
 void bus_write8(uint32_t a, uint8_t v)
 {
     a &= 0xFFFFFF;
-#ifdef NGL_STATIC_CALLBACKS
     if (a < 0x200000) {
         uint32_t dest = ng->sys == SYS_AES ? cart_ram_addr(a) : a;
         if (ngl_callback_pages[dest >> 16]) ngl_callback_invalidate(dest);
     }
-#endif
     if (ng->sys == SYS_AES && a < 0x300000) {
         if (a >= 0x200000) { if (!cart_prot_write8(a, v)) cart_bank_write(a, v); }
         else if (a >= 0x100000) { a = cart_ram_addr(a); WATCH("w8", a, v); ng->ram[a] = v; }
@@ -317,12 +313,10 @@ uint16_t bus_read16(uint32_t a)
 void bus_write16(uint32_t a, uint16_t v)
 {
     a &= 0xFFFFFE;
-#ifdef NGL_STATIC_CALLBACKS
     if (a < 0x200000) {
         uint32_t dest = ng->sys == SYS_AES ? cart_ram_addr(a) : a;
         if (ngl_callback_pages[dest >> 16]) ngl_callback_invalidate(dest);
     }
-#endif
     if (ng->sys == SYS_AES && (a < 0x300000 || a >= 0xE00000)) {
         if (a >= 0x200000 && a < 0x300000) { if (!cart_prot_write16(a, v)) cart_bank_write(a, (uint8_t)v); }
         else if (a >= 0x100000 && a < 0x200000) { a = cart_ram_addr(a); WATCH("w16", a, v); wr16(&ng->ram[a], v); }

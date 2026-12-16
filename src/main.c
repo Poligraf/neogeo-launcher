@@ -1,6 +1,6 @@
 /* Neo Geo Launcher - frontend + frame loop (Neo Geo CD and cartridge sets).
  * Usage: neogeo-launcher                     library frontend (gui.cpp)
- *        neogeo-launcher <disc.cue|disc.chd|set.zip|game.neo> [options]
+ *        neogeo-launcher <disc.cue|disc.chd|set.zip|set.7z|game.neo> [options]
  *   --bios <file>        CD BIOS data tables; auto-detected near CD images by default
  *   --save-dir <dir>     memory card directory (default: ~/.local/share/neogeo-launcher)
  *   --no-card            start without a memory card
@@ -11,7 +11,7 @@
  *   --trace              HLE/hardware log
  *   --headless N         run N frames without a window
  *   --shot F:file.ppm    screenshot at frame F (may be repeated)
- *   NGL_POKE=addr@frame[=value16]  test: write through the CPU path (code overwrite)
+ *   NGL_POKE=addr@frame[=value16][,...]  test: write through the CPU path (code overwrite)
  *   NGL_RANDOM_INPUT=seed  test: reproducible random input (coverage)
  *   --shot-every K:prefix  screenshot of every K-th frame to prefixNNNNNN.ppm (comparison runs)
  *   --wav file.wav       record audio in headless mode
@@ -39,17 +39,20 @@
  *   --extract-cart-program <path>    write decoded P-ROM and list static bank windows
  *   --extract-z80-program <path>     write the cartridge Z80 program (whole M1 ROM as loaded)
  *   --export-neo <file>  write the loaded cartridge as a .neo file (reference runs with Geolith) and exit
- *   --press F:KEYS       press keys from frame F for 6 frames (s=start, a,b,c,d, U,D,L,R, o=coin)
+ *   --press F:KEYS       press keys from frame F for 6 frames (s=start, e=select, a,b,c,d, U,D,L,R, o=coin)
  *   --mvs / --aes        cartridge in arcade mode (MVS: coins, credits, title) or home mode (default: settings)
  *   --four-player / --two-player  select the board for Kizuna Encounter
  *   --free-play 0|1      arcade mode: start without credits (default: settings, on)
  *   --cpu-speed PERCENT  68000 overclock, 100-400 (default: game settings, 100 = original) */
 #include "ngcd.h"
 #include "savestate.h"
+#include "netplay.h"
+#include "rewind.h"
 #ifndef NGL_AOT_ONLY_68K
 #include "m68k.h"
 #endif
 #include "recomp_rt.h"
+#include "irq_sample.h"
 #include "input.h"
 #include "platform.h"
 
@@ -128,6 +131,64 @@ int ngl_irq_boundary_pos(void)   /* Musashi is taking an interrupt (interpreter,
 }
 #endif
 
+/* Interrupt sampling (irq_sample.h, fx68k): the IPL of a level is valid from a cycle one 68000 cycle after the
+   LSPC sets the latch (tick 4 of the pixel in the LSPC simulation). The translated code keeps these times in
+   recomp_rt.c; the reference interpreter here, in its own absolute time base (line start + raw position). */
+#ifndef NGL_AOT_ONLY_68K
+static int64_t int_line_base, int_irq_valid[8], int_stop_end = -1;
+static int int_executing;                /* inside m68k_execute (run_68k_to) */
+static int64_t int_now(void)
+{
+    return int_line_base + ngl_int_seg + ngl_int_carry + (int_executing ? m68k_cycles_run() : 0);
+}
+extern int ngl_mus_in_insn, ngl_mus_last_lead;
+static int irq_raw_level(void) { for (int i = 3; i >= 1; i--) if (ng->irq_pending & (1 << i)) return i; return 0; }
+/* Musashi after an instruction (lead = its sampling lead) or at the start of a slice: the level it has seen.
+   lead -1: STOP has just ended. With translated code active Musashi only runs sections: no sampling. */
+static int int_irq_seen(int lead)
+{
+    if (recomp_active()) return irq_raw_level();
+    if (lead < 0) { int_stop_end = int_now(); return 0; }
+    int64_t now = int_now();
+    if (ngl_mus_in_insn) now += ngl_musashi_insn_pos() - m68k_cycles_run();   /* inside an instruction */
+    return irq_seen_at(ng->irq_pending, int_irq_valid, now - lead);
+}
+/* Musashi in STOP at the start of a slice of num cycles: cycles until the exception starts, or -1 */
+static int int_irq_stop(int num, int *lvl)
+{
+    if (recomp_active()) { *lvl = irq_raw_level(); return 0; }
+    int64_t now = int_now();
+    if (int_stop_end < 0) int_stop_end = now;          /* loaded state */
+    int64_t b = irq_stop_time(ng->irq_pending, (int)((m68k_get_reg(NULL, M68K_REG_SR) >> 8) & 7),
+                              int_irq_valid, int_stop_end, now + num, lvl);
+    if (b < 0) return -1;
+    int_stop_end = -1;
+    return b > now ? (int)(b - now) : 0;
+}
+int ngl_irq_level_for_musashi(void)      /* cpu_update_irq: after an acknowledge or a new latch */
+{
+    if (recomp_active()) return irq_raw_level();
+    return ngl_mus_last_lead < 0 ? 0 : int_irq_seen(ngl_mus_last_lead);   /* STOP: int_irq_stop decides */
+}
+#endif
+void ngl_irq_times_reset(void)
+{
+#ifndef NGL_AOT_ONLY_68K
+    for (int i = 0; i < 8; i++) int_irq_valid[i] = INT64_MIN / 2;
+    int_stop_end = -1;
+#endif
+    recomp_irq_reset_times();
+}
+/* IPL of level lvl valid from line position pos (68000 cycles at normal speed) plus one own cycle */
+void ngl_irq_mark(int lvl, int pos)
+{
+    int raw = ngl_raw_of(pos < 0 ? 0 : pos) + 1;
+    if (recomp_active()) { recomp_irq_at(lvl, raw); return; }
+#ifndef NGL_AOT_ONLY_68K
+    int_irq_valid[lvl & 7] = int_line_base + raw;
+#endif
+}
+
 /* ngl_int_seg / ngl_int_carry and the recompiler's line counters are in the 68000's own cycles */
 int ngl_line_pos(void)
 {
@@ -183,6 +244,29 @@ static void save_ppm(const char *path)
     fclose(f);
 }
 
+/* the game picture as PNG (F12, in-game menu): <data>/screenshots, see present_screenshot_path */
+bool present_screenshot_path(char *out, size_t size);
+void present_notify(const char *msg);
+#include "miniz.h"
+static void save_screenshot(void)
+{
+    char path[1024];
+    static uint8_t rgb[SCREEN_W * SCREEN_H * 3];
+    for (int i = 0; i < SCREEN_W * SCREEN_H; i++) {
+        rgb[i * 3] = (uint8_t)(framebuf[i] >> 16); rgb[i * 3 + 1] = (uint8_t)(framebuf[i] >> 8); rgb[i * 3 + 2] = (uint8_t)framebuf[i];
+    }
+    size_t len = 0;
+    void *png = tdefl_write_image_to_png_file_in_memory_ex(rgb, SCREEN_W, SCREEN_H, 3, &len, 6, MZ_FALSE);
+    bool ok = false;
+    if (png && present_screenshot_path(path, sizeof path)) {
+        FILE *f = plat_fopen(path, "wb");
+        if (f) { ok = fwrite(png, 1, len, f) == len; ok = (fclose(f) == 0) && ok; }
+    }
+    mz_free(png);
+    present_notify(ok ? "SCREENSHOT SAVED" : "COULD NOT SAVE THE SCREENSHOT");
+    if (ok) port_log("screenshot: %s\n", path);
+}
+
 static void parse_press(const char *s)
 {
     if (npresses >= 64) return;
@@ -192,6 +276,7 @@ static void parse_press(const char *s)
     for (k = k ? k + 1 : ""; *k; k++) {
         switch (*k) {
         case 's': p->st |= ST_P1START; break;
+        case 'e': p->st |= ST_P1SELECT; break;
         case 'o': p->coin |= 1; break;   /* coin slot 1 (arcade mode) */
         case 'a': p->p1 |= IN_A; break;
         case 'b': p->p1 |= IN_B; break;
@@ -333,6 +418,55 @@ void main_state(ngstate_t *s)   /* save states: the test input generator, so a l
     ST_IO(s, rnd); ST_IO(s, rin); ST_IO(s, rst); ST_IO(s, rinit);
 }
 
+/* NGL_NETPLAY test: screenshots of the confirmed frames (--shot, --shot-every) */
+static void netplay_test_shots(void)
+{
+    for (int k = 0; k < nshots; k++)
+        if (shots[k].frame == ng->frame) save_ppm(shots[k].path);
+    if (shot_every && ng->frame % shot_every == 0) {
+        char p[300]; snprintf(p, sizeof p, "%s%06llu.ppm", shot_prefix, (unsigned long long)ng->frame); save_ppm(p);
+    }
+}
+
+/* NGL_NETPLAY test: this side's input, random per frame (NGL_NETPLAY_SEED), start now and then */
+static void netplay_test_input(long frame, np_input *in)
+{
+    static uint32_t r; static uint8_t joy, buttons;
+    if (!r) { const char *e = getenv("NGL_NETPLAY_SEED"); r = (e ? (uint32_t)strtoul(e, NULL, 0) : 1u) * 0x9E3779B9u | 1u; }
+    if (frame % 8 == 0) {
+        r ^= r << 13; r ^= r >> 17; r ^= r << 5;
+        joy = (uint8_t)(r & 0xFF);
+        if ((joy & 0x03) == 0x03) joy &= ~0x03u;
+        if ((joy & 0x0C) == 0x0C) joy &= ~0x0Cu;
+        buttons = (r >> 8) % 16 == 0 ? NP_START : 0;
+        if ((r >> 12) % 24 == 0) buttons |= NP_COIN;   /* arcade mode: a coin now and then */
+    }
+    in->joy = joy; in->buttons = buttons;
+}
+
+/* online play (--netplay SPEC, --net-delay N; netplay.h) */
+static const char *net_spec;
+static int net_delay = 2;
+/* test: the library's lobby in the game (--net-host PORT PLAYERS, --net-join HOST[:PORT] PORT) */
+static int net_lobby_port, net_lobby_players;
+static const char *net_lobby_host;
+static const char *net_code_dir;   /* test: --net-code, codes exchanged as files in this folder */
+static bool net_code_host;
+
+/* test: read a whole small file ("" if missing) */
+static void read_small(const char *path, char *out, size_t size)
+{
+    out[0] = 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t n = fread(out, 1, size - 1, f);
+    out[n] = 0;
+    fclose(f);
+}
+
+/* rollback test timing (NGL_ROLLBACK_TEST) */
+static double rb_now(void) { return (double)SDL_GetPerformanceCounter() / (double)SDL_GetPerformanceFrequency(); }
+
 static void random_input(void)
 {
     if (!rinit) {
@@ -374,7 +508,9 @@ static void run_68k_to(int pos)
 #ifndef NGL_AOT_ONLY_68K
     if (!recomp_active()) {
         int run = pos - ngl_int_seg - ngl_int_carry;
+        int_executing = 1;
         int used = run > 0 ? m68k_execute(run) : 0;
+        int_executing = 0;
         int p = ngl_int_seg + ngl_int_carry + used;
         if (p >= pos) { ngl_int_seg = pos; ngl_int_carry = p - pos; }
         else { ngl_int_seg = p; ngl_int_carry = 0; }        /* stopped early (ngl_seg_break) */
@@ -395,9 +531,14 @@ static uint32_t current_68k_pc(void)
 static int line_now_raw(void) { return recomp_active() ? recomp_line_now() : ngl_int_seg + ngl_int_carry; }
 static int line_now(void) { return ngl_pos_of(line_now_raw()); }
 
+static bool vbl_raised;   /* VBlank latch newly set at this line (run_frame) */
 static void run_line_68k(int line)
 {
     if (recomp_active()) recomp_line_begin();
+#ifndef NGL_AOT_ONLY_68K
+    else int_line_base += ngl_cyc_line;
+#endif
+    if (line == VBLANK_LINE && vbl_raised) ngl_irq_mark(IRQ_VBLANK, 0);   /* pixel 0, tick 4 (LSPC sim) */
     ngl_int_seg = 0;
     video_line_begin();
     bool vbl_reload = line == VBLANK_LINE;
@@ -412,11 +553,23 @@ static void run_line_68k(int line)
         int now = line_now();
         if (vbl_reload && TIMER_VBL_RELOAD_PX * 2 <= now) {
             vbl_reload = false;
-            if (ng->lspc_mode & 0x40) ng->timer_count = TIMER_VBL_RELOAD_PX + (int64_t)ng->timer_reload + 1;
+            if (ng->lspc_mode & 0x40) {
+                ng->timer_count = TIMER_VBL_RELOAD_PX + (int64_t)ng->timer_reload + 1;
+                NG_TIMER_LOADED();
+            }
         }
         if ((ng->timer_count + 1) * 2 <= now) {
-            if (ng->lspc_mode & 0x10) {
-                video_log_irq((int)ng->timer_count + 1);
+            /* The interrupt latch (B52) is clocked by the rising edge of enable & carry. With auto reload 0 the
+               counter reloads to all ones every pixel, the carry stays high and only its first pixel raises an
+               interrupt until a nonzero reload lets it fall (lspc_timer.v, irq.v of the MiSTer core). */
+            bool edge = !ng->timer_carry;
+            ng->timer_carry = (ng->lspc_mode & 0x80) && ng->timer_reload == 0;
+            if ((ng->lspc_mode & 0x10) && edge) {
+                if (!(ng->irq_pending & (1 << IRQ_TIMER))) {   /* latch set; IPL changes at tick 4 of the
+                                                                   pixel, i.e. one 68000 cycle later (LSPC sim) */
+                    video_log_irq((int)ng->timer_count + 1);
+                    ngl_irq_mark(IRQ_TIMER, (int)((ng->timer_count + 1) * 2));
+                }
                 ng->irq_pending |= 1 << IRQ_TIMER;  /* raster timer: level 3, vector $64 */
                 cpu_update_irq();
             }
@@ -436,8 +589,9 @@ static void run_frame(void)
     for (int line = 0; line < LINES_PER_FRAME; line++) {
         ng->vpos = line;
         if (line == VBLANK_LINE) {
+            vbl_raised = !(ng->irq_pending & (1 << IRQ_VBLANK));
             ng->irq_pending |= 1 << IRQ_VBLANK; /* VBlank: level 1, vector $68 */
-            if (ng->lspc_mode & 0x40) ng->timer_count = ng->timer_reload + 1;
+            /* the timer reload of VBlank mode (bit 6) comes 271 px into this line, see run_line_68k */
             cpu_update_irq();
         }
         run_line_68k(line);
@@ -501,7 +655,20 @@ static unsigned player_bits(const NglInputMap *m, int p, const Uint8 *k, SDL_Gam
     return v & (0x3FFu | (1u << NGI_COIN));
 }
 
-static SDL_GameController *s_pad[NGI_PLAYERS];   /* gamepads in connection order */
+#include "pad_assign.h"
+const char *present_pad_id(int p);    /* the gamepad chosen for player p (SDL GUID), "" = any */
+int  present_menu_combo(void);        /* 0 Select+Start or Home, 1 Select+Start, 2 Home, 3 L3+R3 */
+int  present_run_ahead(void);         /* frames run ahead (0 off) */
+bool present_rewind_enabled(void);
+static SDL_GameController *s_pad[NGI_PLAYERS];   /* each player's gamepad (pad_assign.h) */
+static SDL_GameController *s_open[16];            /* connected gamepads in connection order */
+static int s_nopen;
+static void pads_assign(void)
+{
+    const char *ids[NGI_PLAYERS];
+    for (int p = 0; p < NGI_PLAYERS; p++) ids[p] = present_pad_id(p);
+    ngl_pad_assign(s_open, s_nopen, ids, NGI_PLAYERS, s_pad);
+}
 const char *ngl_player_pad_name(int p)
 {
     if (p < 0 || p >= NGI_PLAYERS || !s_pad[p]) return NULL;
@@ -528,29 +695,6 @@ static void wait_until(double t)
     }
 }
 
-/* linear resampler for the stereo output: in n frames -> out (returns frames), step = input frames per output
-   frame; keeps the last frame and the fractional position between calls */
-static int resample(const int16_t *in, int n, int16_t *out, int max_out, double step)
-{
-    static int16_t prev[2];
-    static double pos = -1.0;                    /* -1 = prev, 0..n-1 = in[] */
-    int m = 0;
-    if (n <= 0) return 0;
-    while (pos < n - 1 && m < max_out) {
-        int i = (int)floor(pos);
-        double f = pos - i;
-        for (int c = 0; c < 2; c++) {
-            double a = i < 0 ? prev[c] : in[i * 2 + c], b = in[(i + 1) * 2 + c];
-            out[m * 2 + c] = (int16_t)lrint(a + (b - a) * f);
-        }
-        m++;
-        pos += step;
-    }
-    pos -= n;
-    if (pos < -1.0) pos = -1.0;
-    prev[0] = in[(n - 1) * 2]; prev[1] = in[(n - 1) * 2 + 1];
-    return m;
-}
 
 /* Use the existing BIOS data loader to validate each candidate. */
 static void load_bios_data(const char *explicit_path, const char *disc, bool cart)
@@ -619,10 +763,19 @@ int  present_frame_rate_mode(void);   /* 0 original, 1 60 Hz (AUTO resolved) */
 double present_refresh_hz(void);      /* refresh rate of the window's display, 0 = unknown */
 bool present_set_vsync(bool on);      /* true if vsync is active */
 
+void present_set_status(const char *s);   /* a line that stays, bottom left ("" or NULL: none) */
+
 int main(int argc, char **argv)
 {
     plat_init();
     SDL_SetMainReady();
+#ifndef _WIN32
+    /* SDL draws the window frame on GNOME Wayland through libdecor's GTK plugin, which loads GTK's accessibility
+       bridge. GTK never runs its main loop here, so the bridge cannot answer: gnome-shell and the launcher then
+       wait on each other in 25 s D-Bus timeouts and the window does not appear (seen 2026-12-15). The launcher
+       has no GTK widgets, so the bridge is not needed. */
+    if (!getenv("NO_AT_BRIDGE")) plat_setenv("NO_AT_BRIDGE", "1");
+#endif
     bool restarting = getenv("NGL_GAME_RESTART") != NULL;
     if (restarting) plat_unsetenv("NGL_GAME_RESTART");
     if (argc == 1 || (argc == 2 && !strcmp(argv[1], "--gui"))) {
@@ -708,6 +861,13 @@ int main(int argc, char **argv)
         }
         else if (!strcmp(argv[i], "--save-dir") && i + 1 < argc) snprintf(ng->save_dir, sizeof ng->save_dir, "%s", argv[++i]);
         else if (!strcmp(argv[i], "--no-card")) ng->save_dir[0] = 0;
+        else if (!strcmp(argv[i], "--netplay") && i + 1 < argc) net_spec = argv[++i];
+        else if (!strcmp(argv[i], "--net-delay") && i + 1 < argc) net_delay = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--net-code") && i + 3 < argc) {   /* test: host|join PORT DIR, codes as files */
+            net_code_host = !strcmp(argv[++i], "host"); net_lobby_port = atoi(argv[++i]); net_code_dir = argv[++i];
+        }
+        else if (!strcmp(argv[i], "--net-host") && i + 2 < argc) { net_lobby_port = atoi(argv[++i]); net_lobby_players = atoi(argv[++i]); }
+        else if (!strcmp(argv[i], "--net-join") && i + 2 < argc) { net_lobby_host = argv[++i]; net_lobby_port = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--lo") && i + 1 < argc) lo = argv[++i];
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--fullscreen")) fullscreen = true;
@@ -751,9 +911,12 @@ int main(int argc, char **argv)
     }
     if (verify) recomp_enable_verify();
 #endif
+    if (getenv("NGL_NETPLAY")) net_spec = getenv("NGL_NETPLAY");
+    if (net_spec || net_lobby_port) netplay_prepare();   /* online play: the same start on every side */
     size_t dl = strlen(disc);
-    bool cart = dl > 4 && ((!strcasecmp(disc + dl - 4, ".zip") && !disc_archive_is_cd(disc, NULL, 0)) ||
-                           !strcasecmp(disc + dl - 4, ".neo"));
+    bool cart = (dl > 4 && ((!strcasecmp(disc + dl - 4, ".zip") && !disc_archive_is_cd(disc, NULL, 0)) ||
+                            !strcasecmp(disc + dl - 4, ".neo"))) ||
+                (dl > 3 && !strcasecmp(disc + dl - 3, ".7z"));   /* 7z: cartridge sets only */
     if (extract_name) {
         if (cart || !disc_open(disc)) {
             fprintf(stderr, "--extract-disc-file requires a readable CD image\n");
@@ -838,6 +1001,78 @@ int main(int argc, char **argv)
         for (int i = 0; i < 10; i++) if (ng->dip_opt[i] < 0 && dip[i] >= 0) ng->dip_opt[i] = dip[i];
         for (int i = 0; i < 2; i++) if (ng->dip_count[i] < 0 && cnt[i] >= 0) ng->dip_count[i] = cnt[i];
     }
+    /* online play: every side meets before its machine starts and takes over player 1's settings */
+    bool net_ok = false, disc_opened = false;
+    if ((net_spec || net_lobby_port) && !print_id && !print_wait && !print_dips && !extract_dir && !profile_path) {
+        if (!cart) {
+            if (!disc_open(disc)) { fprintf(stderr, "could not read disc\n"); return 1; }
+            disc_opened = true;
+        }
+        np_settings s;
+        memset(&s, 0, sizeof s);
+        s.mvs = mvs_cli > 0;
+        if (net_code_dir) {   /* test: connection by codes */
+            static np_lobby l;
+            char hp[1100], ap[1100], code[4000];
+            snprintf(hp, sizeof hp, "%s/host.code", net_code_dir);
+            snprintf(ap, sizeof ap, "%s/answer.code", net_code_dir);
+            const char *stun = getenv("NGL_STUN") ? getenv("NGL_STUN") : "stun.cloudflare.com:3478";
+            uint32_t gid = cart ? cart_id() : disc_id();
+            bool ok;
+            if (net_code_host) ok = netplay_code_host(net_lobby_port, gid, stun);
+            else {
+                do { SDL_Delay(50); read_small(hp, code, sizeof code); } while (!code[0]);
+                ok = netplay_code_join(net_lobby_port, gid, stun, code);
+            }
+            bool written = false, answered = false;
+            if (ok) do {
+                SDL_Delay(5);
+                netplay_code_poll(&l);
+                if (!written && netplay_code_local()) {
+                    FILE *f = fopen(net_code_host ? hp : ap, "w");
+                    if (f) { fputs(netplay_code_local(), f); fclose(f); }
+                    fprintf(stderr, "code: %zu characters\n", strlen(netplay_code_local()));
+                    written = true;
+                }
+                if (net_code_host && written && !answered) {
+                    read_small(ap, code, sizeof code);
+                    if (code[0]) { answered = true; if (!netplay_code_answer(code)) break; }
+                }
+            } while (l.state == 0);
+            netplay_code_close();
+            if (!ok || l.state != 1) { fprintf(stderr, "code: %s\n", netplay_error()); return 5; }
+            fprintf(stderr, "code: %s\n", l.spec);
+            net_spec = l.spec;
+        } else if (net_lobby_port) {   /* test: the lobby first */
+            static np_lobby l;
+            bool ok = net_lobby_host ? netplay_lobby_join(net_lobby_host, net_lobby_port, cart ? cart_id() : disc_id())
+                                     : netplay_lobby_host(net_lobby_port, net_lobby_players, cart ? cart_id() : disc_id());
+            if (ok) do { SDL_Delay(5); netplay_lobby_poll(&l); } while (l.state == 0);
+            netplay_lobby_close(false);
+            if (!ok || l.state < 0) { fprintf(stderr, "lobby: %s\n", netplay_error()); return 5; }
+            fprintf(stderr, "lobby: %s\n", l.spec);
+            net_spec = l.spec;
+        } s.free_play = free_play_cli >= 0 ? free_play_cli != 0 : ngl_free_play;
+        s.region = (int8_t)ng->region; s.cpu_speed = (int16_t)(cpu_cli > 0 ? cpu_cli : 100);
+        for (int i = 0; i < 10; i++) s.dip_opt[i] = ng->dip_opt[i];
+        for (int i = 0; i < 2; i++) s.dip_count[i] = ng->dip_count[i];
+        int r = -1;
+        if (netplay_begin(net_spec, cart ? cart_id() : disc_id(), net_delay, &s))
+            while ((r = netplay_connect()) == 0) SDL_Delay(5);
+        if (r > 0) {
+            netplay_host_settings(&s);
+            mvs_cli = s.mvs; free_play_cli = s.free_play; ng->region = s.region; cpu_cli = s.cpu_speed;
+            for (int i = 0; i < 10; i++) ng->dip_opt[i] = s.dip_opt[i];
+            for (int i = 0; i < 2; i++) ng->dip_count[i] = s.dip_count[i];
+            net_ok = true;
+            fprintf(stderr, "netplay: handshake done, %d players, this side player %d\n", netplay_players(),
+                    netplay_local_player() + 1);
+        } else {
+            fprintf(stderr, "netplay: %s\n", netplay_error());
+            netplay_end();
+            if (headless) return 5;
+        }
+    }
     if (cpu_cli > 0) ngl_set_cpu_speed(cpu_cli);
     static char auto_lib[1024];
     if (cart) {                                   /* cartridge set (AES/MVS game, home or arcade mode) */
@@ -882,7 +1117,7 @@ int main(int argc, char **argv)
         }
         extern int ngl_cart; ngl_cart = 1;
     } else {
-    if (!disc_open(disc)) { fprintf(stderr, "could not read disc\n"); return 1; }
+    if (!disc_opened && !disc_open(disc)) { fprintf(stderr, "could not read disc\n"); return 1; }
     if (print_id) { printf("%08x\n", disc_id()); return 0; }
     if (list_files) {
         for (int i = 0; i < disc_file_count(); i++)
@@ -955,7 +1190,10 @@ int main(int argc, char **argv)
 #ifndef NGL_AOT_ONLY_68K
     m68k_init();
     m68k_set_cpu_type(M68K_CPU_TYPE_68000);
+    { extern int (*ngl_irq_hook)(int); extern int (*ngl_irq_stop_hook)(int, int *);
+      ngl_irq_hook = int_irq_seen; ngl_irq_stop_hook = int_irq_stop; }
 #endif
+    ngl_irq_times_reset();
     recomp_init();
     if (profile_path) recomp_open_profile(profile_path);
     if (recomp_lib == auto_lib && auto_lib[0]) {
@@ -1004,6 +1242,8 @@ int main(int argc, char **argv)
         FILE *wf = wav ? fopen(wav, "wb") : NULL;
         uint32_t wbytes = 0;
         if (wf) fwrite("RIFF\0\0\0\0WAVEfmt \x10\0\0\0\1\0\2\0\x44\xac\0\0\x10\xb1\x02\0\4\0\x10\0data\0\0\0\0", 1, 44, wf);
+        if (net_ok)
+            return netplay_headless(headless, run_frame, netplay_test_input, netplay_test_shots);
         for (long f = 0; f < headless; f++) {
             ng->in_p1 = 0; ng->in_status = 0; ngl_in_coin = 0;
             random_input();
@@ -1011,19 +1251,130 @@ int main(int argc, char **argv)
                 if (ng->frame >= presses[k].frame && ng->frame < presses[k].frame + 6) {
                     ng->in_p1 |= presses[k].p1; ng->in_status |= presses[k].st; ngl_in_coin |= presses[k].coin;
                 }
-            {   /* Test: NGL_POKE=addr@frame writes the existing value back through the CPU write path (checks
-                   detection of writes into translated code, behaviour stays the same) */
-                static long poke_adr = -1, poke_frame = -1; static int poke_init;
-                if (!poke_init) { poke_init = 1; const char *e = getenv("NGL_POKE");
-                    if (e && strchr(e, '@')) { poke_adr = strtol(e, NULL, 16); poke_frame = atol(strchr(e, '@') + 1); } }
-                if ((long)ng->frame == poke_frame) {   /* addr@frame[=value16]: without a value, the existing
-                                                          value */
-                    const char *v = strchr(getenv("NGL_POKE"), '=');
-                    if (v) cpu_write16((unsigned)poke_adr, (uint16_t)strtoul(v + 1, NULL, 16));
-                    else cpu_write8((unsigned)poke_adr, ng->ram[poke_adr & 0x1FFFFF]);
+            {   /* Test: NGL_POKE=addr@frame[=value16][,addr@frame[=value16]...] writes through the CPU write path;
+                   without a value the existing value is written back (checks detection of writes into translated
+                   code, behaviour stays the same) */
+                static struct { long adr, frame; int has; unsigned value; } pokes[64];
+                static int npokes = -1;
+                if (npokes < 0) {
+                    npokes = 0;
+                    for (const char *e = getenv("NGL_POKE"); e && *e && npokes < 64;) {
+                        char *end;
+                        long adr = strtol(e, &end, 16);
+                        if (*end != '@') break;
+                        pokes[npokes].adr = adr;
+                        pokes[npokes].frame = strtol(end + 1, &end, 10);
+                        pokes[npokes].has = *end == '=';
+                        if (*end == '=') pokes[npokes].value = (unsigned)strtoul(end + 1, &end, 16);
+                        npokes++;
+                        e = *end == ',' ? end + 1 : end;
+                    }
+                }
+                for (int k = 0; k < npokes; k++)
+                    if ((long)ng->frame == pokes[k].frame) {
+                        if (pokes[k].has) cpu_write16((unsigned)pokes[k].adr, (uint16_t)pokes[k].value);
+                        else cpu_write8((unsigned)pokes[k].adr, ng->ram[pokes[k].adr & 0x1FFFFF]);
+                    }
+            }
+            {   /* Test: NGL_ROLLBACK_TEST=N keeps the state before every frame and every N frames goes back N
+                   frames and runs them again with the same inputs; the RAM/VRAM/Z80 hashes must match (rollback) */
+                enum { RB_MAX = 17 };
+                static int rb_n = -1; static uint8_t *rb_buf[RB_MAX]; static size_t rb_size[RB_MAX], rb_cap[RB_MAX];
+                static struct { uint8_t p1, p2, st, coin; uint32_t h[3]; } rb_in[RB_MAX];
+                static long rb_bad, rb_checks; static double rb_tkeep, rb_tput, rb_trun, rb_trerun; static long rb_nkeep, rb_nput, rb_nrun, rb_nrerun;
+                if (rb_n < 0) { const char *e = getenv("NGL_ROLLBACK_TEST"); rb_n = e ? atoi(e) : 0; if (rb_n >= RB_MAX) rb_n = RB_MAX - 1; }
+                if (rb_n > 0) {
+                    long fr = (long)ng->frame; int k = (int)(fr % RB_MAX);
+                    double t0 = rb_now();
+                    if (!state_keep(&rb_buf[k], &rb_size[k], &rb_cap[k])) { fprintf(stderr, "rollback: %s\n", state_error()); return 1; }
+                    double t1 = rb_now(); rb_tkeep += t1 - t0; rb_nkeep++;
+                    rb_in[k].p1 = ng->in_p1; rb_in[k].p2 = ng->in_p2; rb_in[k].st = ng->in_status; rb_in[k].coin = (uint8_t)ngl_in_coin;
+                    run_frame();
+                    double t2 = rb_now(); rb_trun += t2 - t1; rb_nrun++;
+                    rb_in[k].h[0] = recomp_hash(ng->ram, 0x110000); rb_in[k].h[1] = recomp_hash((uint8_t *)ng->vram, sizeof ng->vram);
+                    rb_in[k].h[2] = recomp_hash(ng->z80ram, sizeof ng->z80ram);
+                    if (fr + 1 >= rb_n && (fr + 1) % rb_n == 0) {
+                        long from = fr + 1 - rb_n;
+                        uint8_t sp1 = ng->in_p1, sp2 = ng->in_p2, sst = ng->in_status; uint8_t scoin = ngl_in_coin;
+                        double t3 = rb_now();
+                        if (!state_put_back(rb_buf[from % RB_MAX], rb_size[from % RB_MAX])) { fprintf(stderr, "rollback: %s\n", state_error()); return 1; }
+                        rb_tput += rb_now() - t3; rb_nput++;
+                        for (long g = from; g <= fr; g++) {
+                            int j = (int)(g % RB_MAX);
+                            if (g != from) state_keep(&rb_buf[j], &rb_size[j], &rb_cap[j]);
+                            ng->in_p1 = rb_in[j].p1; ng->in_p2 = rb_in[j].p2; ng->in_status = rb_in[j].st; ngl_in_coin = rb_in[j].coin;
+                            ngl_video_skip = g != fr;   /* only the last frame run again is shown */
+                            double t4 = rb_now();
+                            run_frame();
+                            if (g != fr) { rb_trerun += rb_now() - t4; rb_nrerun++; }
+                            ngl_video_skip = false;
+                            uint32_t h0 = recomp_hash(ng->ram, 0x110000), h1 = recomp_hash((uint8_t *)ng->vram, sizeof ng->vram);
+                            uint32_t h2 = recomp_hash(ng->z80ram, sizeof ng->z80ram);
+                            rb_checks++;
+                            if (h0 != rb_in[j].h[0] || h1 != rb_in[j].h[1] || h2 != rb_in[j].h[2]) {
+                                if (rb_bad++ < 10) fprintf(stderr, "rollback: frame %ld differs (ram %d vram %d z80 %d)\n", g,
+                                                          h0 != rb_in[j].h[0], h1 != rb_in[j].h[1], h2 != rb_in[j].h[2]);
+                                rb_in[j].h[0] = h0; rb_in[j].h[1] = h1; rb_in[j].h[2] = h2;
+                            }
+                        }
+                        ng->in_p1 = sp1; ng->in_p2 = sp2; ng->in_status = sst; ngl_in_coin = scoin;
+                        while (sound_fetch(dump, 4096) > 0) {}   /* the rerun frames' sound is not heard */
+                    }
+                    if (f == headless - 1)
+                        fprintf(stderr, "rollback test: %ld frames checked, %ld differ; state %zu bytes, keep %.3f ms, put back %.3f ms, frame %.3f ms, undrawn frame %.3f ms\n",
+                                rb_checks, rb_bad, rb_size[k], 1e3 * rb_tkeep / (rb_nkeep ? rb_nkeep : 1),
+                                1e3 * rb_tput / (rb_nput ? rb_nput : 1), 1e3 * rb_trun / (rb_nrun ? rb_nrun : 1),
+                                1e3 * rb_trerun / (rb_nrerun ? rb_nrerun : 1));
+                } else {
+                    /* Tests: NGL_RUNAHEAD_TEST=N runs N frames ahead after every frame and goes back, as the
+                       window does (compare NGL_HASHLOG and --wav with a plain run: they must be identical);
+                       NGL_REWIND_TEST=N records every frame and at frame 3N goes back N frames, checking each */
+                    static int ra_n = -1, rw_n = -1;
+                    static uint8_t *ab; static size_t as, ac;
+                    static uint32_t rw_h[4096];
+                    static double ra_t, rw_t; static long ra_k, rw_k, rw_bad, rw_checked;
+                    if (ra_n < 0) {
+                        ra_n = getenv("NGL_RUNAHEAD_TEST") ? atoi(getenv("NGL_RUNAHEAD_TEST")) : 0;
+                        rw_n = getenv("NGL_REWIND_TEST") ? atoi(getenv("NGL_REWIND_TEST")) : 0;
+                        if (rw_n > 4000) rw_n = 4000;
+                    }
+                    run_frame();
+                    if (ra_n > 0) {
+                        int got;
+                        while ((got = sound_fetch(dump, 4096)) > 0)
+                            if (wf) { fwrite(dump, 4, (size_t)got, wf); wbytes += (uint32_t)got * 4; }
+                        double t0 = rb_now();
+                        if (state_keep(&ab, &as, &ac)) {
+                            for (int i = 0; i < ra_n; i++) { ngl_video_skip = i < ra_n - 1; run_frame(); }
+                            ngl_video_skip = false;
+                            state_put_back(ab, as);
+                        }
+                        ra_t += rb_now() - t0; ra_k++;
+                        if (f == headless - 1) fprintf(stderr, "run-ahead test: %d frames ahead, %.3f ms per frame extra\n", ra_n, 1e3 * ra_t / ra_k);
+                    }
+                    if (rw_n > 0) {
+                        double t0 = rb_now();
+                        rewind_record();
+                        rw_t += rb_now() - t0; rw_k++;
+                        long fr = (long)ng->frame;
+                        rw_h[fr % 4096] = recomp_hash(ng->ram, 0x110000) * 31u + recomp_hash((uint8_t *)ng->vram, sizeof ng->vram);
+                        if (fr == 3L * rw_n) {
+                            fprintf(stderr, "rewind test: %.1f s kept in %.1f MB, record %.3f ms\n", rewind_seconds(),
+                                    rewind_bytes() / 1048576.0, 1e3 * rw_t / rw_k);
+                            for (int i = 0; i < rw_n; i++) {
+                                if (!rewind_step()) { fprintf(stderr, "rewind test: nothing left after %d\n", i); break; }
+                                long g = (long)ng->frame;
+                                uint32_t h = recomp_hash(ng->ram, 0x110000) * 31u + recomp_hash((uint8_t *)ng->vram, sizeof ng->vram);
+                                rw_checked++;
+                                if (h != rw_h[g % 4096] && rw_bad++ < 5) fprintf(stderr, "rewind test: frame %ld differs\n", g);
+                            }
+                            fprintf(stderr, "rewind test: %ld frames back checked, %ld differ, now at frame %llu\n", rw_checked,
+                                    rw_bad, (unsigned long long)ng->frame);
+                            while (sound_fetch(dump, 4096) > 0) {}
+                        }
+                    }
                 }
             }
-            run_frame();
             if (st_save_at >= 0 && (long)ng->frame == st_save_at && !state_save(st_save_path))
                 fprintf(stderr, "state: %s\n", state_error());
             {   /* diagnostics: NGL_HASHLOG=file writes one RAM/VRAM hash per frame */
@@ -1083,7 +1434,7 @@ int main(int argc, char **argv)
         return 1;
     }
     if (present_open(disc, scale, fullscreen) != 0) return 1;   /* present.cpp: OpenGL, shaders, menu */
-    if (!restarting) present_auto_load_state();
+    if (!restarting && !net_spec) present_auto_load_state();   /* online play starts alike on every side */
 
     SDL_AudioSpec want = { 0 }, have;
     want.freq = sound_output_rate();
@@ -1100,7 +1451,19 @@ int main(int argc, char **argv)
     const double game_hz = 1000.0 / frame_ms;
     double next = now_ms(), last_loop = now_ms(), acc = 0;
     unsigned vsync_tick = 0;
-    int16_t abuf[4096 * 2], rbuf[4200 * 2];
+    int16_t abuf[4096 * 2];
+
+    /* online play: 2 playing, 3 ended or failed (the picture stays, the menu quits) */
+    int net = 0;
+    np_input net_in = { 0, 0 };
+    double net_status_at = 0;
+    if (net_spec) {
+        net = net_ok ? 2 : 3;
+        char m[200];
+        if (net_ok) snprintf(m, sizeof m, "ONLINE: YOU ARE PLAYER %d", netplay_local_player() + 1);
+        else snprintf(m, sizeof m, "ONLINE: %s", netplay_error());
+        if (net_ok) present_notify(m); else present_set_status(m);
+    }
 
     while (running) {
         int state_action = 0;                     /* 3 save, 4 load: between two frames */
@@ -1111,32 +1474,52 @@ int main(int argc, char **argv)
             present_event(&e);
             if (e.type == SDL_QUIT) running = false;
             else if (e.type == SDL_CONTROLLERDEVICEADDED) {
-                for (int k = 0; k < players; k++) if (!pad[k]) { pad[k] = SDL_GameControllerOpen(e.cdevice.which); break; }
+                SDL_GameController *c = s_nopen < 16 ? SDL_GameControllerOpen(e.cdevice.which) : NULL;
+                bool known = false;
+                for (int k = 0; k < s_nopen; k++) known = known || s_open[k] == c;
+                if (c && !known) s_open[s_nopen++] = c;
+                pads_assign();
             } else if (e.type == SDL_CONTROLLERDEVICEREMOVED) {
-                for (int k = 0; k < players; k++)
-                    if (pad[k] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pad[k])) == e.cdevice.which) {
-                        SDL_GameControllerClose(pad[k]); pad[k] = NULL;
+                for (int k = 0; k < s_nopen; k++)
+                    if (SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(s_open[k])) == e.cdevice.which) {
+                        SDL_GameControllerClose(s_open[k]);
+                        memmove(&s_open[k], &s_open[k + 1], sizeof *s_open * (size_t)(s_nopen - k - 1));
+                        s_nopen--;
+                        break;
                     }
+                pads_assign();
             } else if (e.type == SDL_KEYDOWN && !e.key.repeat) {
                 SDL_Scancode sc = e.key.keysym.scancode;
                 if ((sc == SDL_SCANCODE_ESCAPE || sc == SDL_SCANCODE_F1) && !menu_was_open) present_toggle_menu();
                 if (sc == SDL_SCANCODE_F11) present_toggle_fullscreen();
-                if (sc == SDL_SCANCODE_F12) save_ppm("neogeo-launcher_screenshot.ppm");
-                if (!present_menu_active()) {
+                if (sc == SDL_SCANCODE_F12) save_screenshot();
+                if (!present_menu_active() && !net) {
                     if (sc == SDL_SCANCODE_F5) state_action = 3;
                     if (sc == SDL_SCANCODE_F8) state_action = 4;
                     if (sc == SDL_SCANCODE_F6) present_state_slot_step(-1);
                     if (sc == SDL_SCANCODE_F7) present_state_slot_step(1);
                 }
-                if (sc == SDL_SCANCODE_TAB && !present_menu_active()) fast = true;
+                if (sc == SDL_SCANCODE_TAB && !present_menu_active() && !net) fast = true;   /* not in online play */
             } else if (e.type == SDL_KEYUP && e.key.keysym.scancode == SDL_SCANCODE_TAB) fast = false;
         }
-        /* menu: Select (Back) + Start together, or the Guide/Home button (Xbox, PS), on any gamepad */
+        /* menu: Select (Back) + Start together and/or the Guide/Home button (Xbox, PS), or L3+R3, on any
+           player's gamepad (setting MENU BUTTON) */
         bool combo = false;
-        for (int k = 0; k < players; k++)
-            if (pad[k] && ((SDL_GameControllerGetButton(pad[k], SDL_CONTROLLER_BUTTON_BACK) &&
-                            SDL_GameControllerGetButton(pad[k], SDL_CONTROLLER_BUTTON_START)) ||
-                           (SDL_GameControllerGetButton(pad[k], SDL_CONTROLLER_BUTTON_GUIDE) && !guide_bound(present_input_map(), k)))) combo = true;
+        {
+            static int every;   /* the settings follow the menu: check now and then */
+            static int mc;
+            if (every++ % 30 == 0) { mc = present_menu_combo(); pads_assign(); }
+            for (int k = 0; k < players; k++) {
+                SDL_GameController *c = pad[k];
+                if (!c) continue;
+                bool ss = SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_BACK) &&
+                          SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_START);
+                bool home = SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_GUIDE) && !guide_bound(present_input_map(), k);
+                bool sticks = SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_LEFTSTICK) &&
+                              SDL_GameControllerGetButton(c, SDL_CONTROLLER_BUTTON_RIGHTSTICK);
+                if ((mc == 0 && (ss || home)) || (mc == 1 && ss) || (mc == 2 && home) || (mc == 3 && sticks)) combo = true;
+            }
+        }
         if (combo && !combo_held) present_toggle_menu();
         combo_held = combo;
 
@@ -1159,6 +1542,7 @@ int main(int argc, char **argv)
             k = held;
         }
         ng->in_p1 = ng->in_p2 = ngl_in_p3 = ngl_in_p4 = ng->in_status = ngl_in_coin = 0;
+        net_in.joy = net_in.buttons = 0;
         if (!present_menu_active() && !combo) {
             const NglInputMap *map = present_input_map();
             unsigned b1 = player_bits(map, 0, k, pad[0]), b2 = player_bits(map, 1, k, pad[1]);
@@ -1170,6 +1554,10 @@ int main(int argc, char **argv)
             /* coins: each player's COIN; in arcade mode SELECT as well (an MVS has no select buttons) */
             unsigned coin = 1u << NGI_COIN | (ngl_mvs ? 1u << NGI_SELECT : 0);
             ngl_in_coin = (uint8_t)((b1 & coin ? 1 : 0) | (b2 & coin ? 2 : 0));
+            /* online play: this machine's player 1 controls play the player this side is */
+            net_in.joy = (uint8_t)b1;
+            net_in.buttons = (uint8_t)((b1 & 1u << NGI_START ? NP_START : 0) | (b1 & 1u << NGI_SELECT ? NP_SELECT : 0) |
+                                       (b1 & coin ? NP_COIN : 0));
             if (ngl_ftc1b) {
                 unsigned b3 = player_bits(map, 2, k, pad[2]), b4 = player_bits(map, 3, k, pad[3]);
                 ngl_in_p3 = (uint8_t)b3;
@@ -1179,9 +1567,32 @@ int main(int argc, char **argv)
                 if (b3 & coin) ngl_in_coin |= 1;
                 if (b4 & coin) ngl_in_coin |= 2;
             }
-            random_input();
+            if (!net) random_input();
+            else if (getenv("NGL_NETPLAY_SEED")) {   /* test: random input as in the headless test */
+                static long nf;
+                netplay_test_input(nf++, &net_in);
+            }
             if (hold) fprintf(stderr, "input frame %llu p1=%02x p2=%02x st=%02x\n", (unsigned long long)ng->frame,
                               ng->in_p1, ng->in_p2, ng->in_status);
+        }
+
+        /* rewind: hold R (unless a player uses it) or the right stick button (R3) */
+        bool rewinding = false;
+        if (!net && present_rewind_enabled() && !present_menu_active()) {
+            const NglInputMap *map = present_input_map();
+            bool key_free = true, r3_free = present_menu_combo() != 3;
+            for (int p = 0; p < NGI_PLAYERS; p++)
+                for (int i = 0; i < NGI_COUNT; i++) {
+                    if (map->key[p][i] == SDL_SCANCODE_R) key_free = false;
+                    if (map->pad[p][i] == SDL_CONTROLLER_BUTTON_RIGHTSTICK) r3_free = false;
+                }
+            if (key_free && k[SDL_SCANCODE_R]) rewinding = true;
+            for (int p = 0; p < players && r3_free; p++)
+                if (pad[p] && SDL_GameControllerGetButton(pad[p], SDL_CONTROLLER_BUTTON_RIGHTSTICK)) rewinding = true;
+        }
+        {
+            static bool shown;
+            if (rewinding != shown) { present_set_status(rewinding ? "<< REWIND" : ""); shown = rewinding; }
         }
 
         /* pacing: which rate the game runs at and whether this loop pass emulates a frame */
@@ -1218,29 +1629,81 @@ int main(int argc, char **argv)
             }
         }
 
-        if (!present_menu_active() && emulate) { /* the menu pauses the game */
-            run_frame();
-            int n = sound_fetch(abuf, 4096);
-            int vol = present_volume();
-            if (vol < 100) for (int i = 0; i < n * 2; i++) abuf[i] = (int16_t)(abuf[i] * vol / 100);
-            if (adev && n > 0 && !fast) {
-                /* the sound is made for 59.60 frames per second: resample it to the rate the game runs at, and
-                   steer the queue towards 60 ms (clock drift between the screen and the sound card) */
-                double queued = SDL_GetQueuedAudioSize(adev) / 4.0, target = have.freq * 0.06;
+        /* the menu pauses the game, but not in online play (the others play on) */
+        if ((!present_menu_active() || net == 2) && emulate && net != 3) {
+            int real_n = 0;
+            bool have_real = false;
+            double queued = adev ? SDL_GetQueuedAudioSize(adev) / 4.0 : 0;
+            if (adev && !fast) {
+                /* the sound is made for 59.60 frames per second: the sound module resamples it to the rate the
+                   game runs at, and steers the queue towards 60 ms (clock drift between screen and sound card) */
+                double target = have.freq * 0.06;
                 double ratio = game_hz / run_hz * (1.0 + 0.005 * (target - queued) / target);
                 if (ratio < 0.98 * game_hz / run_hz) ratio = 0.98 * game_hz / run_hz;
                 if (ratio > 1.02 * game_hz / run_hz) ratio = 1.02 * game_hz / run_hz;
-                int m = resample(abuf, n, rbuf, 4200, 1.0 / ratio);
-                if (queued < have.freq / 5.0) SDL_QueueAudio(adev, rbuf, (Uint32)m * 4);
+                sound_set_output_ratio(ratio);
             }
+            if (net == 2) {
+                if (netplay_frame(&net_in, run_frame, true) < 0) {
+                    char m[200]; snprintf(m, sizeof m, "ONLINE: %s", netplay_error());
+                    present_set_status(m); net = 3;
+                } else if (now_ms() - net_status_at > 500) {
+                    np_stats st; netplay_stats(&st);
+                    static long quit_at = -2;   /* test: NGL_NETPLAY_FRAMES=n ends the window after n frames */
+                    if (quit_at == -2) quit_at = getenv("NGL_NETPLAY_FRAMES") ? atol(getenv("NGL_NETPLAY_FRAMES")) : -1;
+                    if (quit_at > 0 && st.frames >= quit_at) {
+                        fprintf(stderr, "netplay: %ld frames, %u rollbacks (max %u), %ld run again, ping %.1f ms, %ld desyncs\n",
+                                st.frames, st.rollbacks, st.max_rollback, st.rerun, st.ping_ms, st.desyncs);
+                        running = false;
+                    }
+                    char m[120];
+                    snprintf(m, sizeof m, "P%d  PING %d MS  ROLLBACK %u", netplay_local_player() + 1, (int)lround(st.ping_ms),
+                             st.last_rollback);
+                    present_set_status(m);
+                    net_status_at = now_ms();
+                }
+            } else if (rewinding) {
+                /* back one frame; its picture comes from one frame run from there, which is undone again */
+                static uint8_t *rb; static size_t rbs, rbc;
+                if (rewind_step() && state_keep(&rb, &rbs, &rbc)) { run_frame(); state_put_back(rb, rbs); }
+                while (sound_fetch(abuf, 4096) > 0) {}   /* rewinding is silent */
+            } else {
+                int ra = fast ? 0 : present_run_ahead();
+                if (ra > 0) {
+                    /* run-ahead: the real frame (heard, not shown), then ra frames ahead with the same input, the
+                       last one shown, and back to the real frame. The game reacts ra frames earlier on screen. */
+                    static uint8_t *ab; static size_t as, ac;
+                    ngl_video_skip = true;
+                    run_frame();
+                    ngl_video_skip = false;
+                    real_n = sound_fetch(abuf, 4096);
+                    have_real = true;
+                    if (present_rewind_enabled()) rewind_record();
+                    if (state_keep(&ab, &as, &ac)) {
+                        for (int i = 0; i < ra; i++) { ngl_video_skip = i < ra - 1; run_frame(); }
+                        ngl_video_skip = false;
+                        state_put_back(ab, as);
+                    }
+                } else {
+                    run_frame();
+                    if (present_rewind_enabled()) rewind_record();
+                }
+            }
+            int n = have_real ? real_n : sound_fetch(abuf, 4096);
+            int vol = present_volume();
+            if (vol < 100) for (int i = 0; i < n * 2; i++) abuf[i] = (int16_t)(abuf[i] * vol / 100);
+            if (adev && n > 0 && !fast && queued < have.freq / 5.0) SDL_QueueAudio(adev, abuf, (Uint32)n * 4);
         }
 
         int act = present_frame(framebuf, SCREEN_W, SCREEN_H);
         if (act == 3 || act == 4) state_action = act;
+        if (state_action && net) { present_notify("SAVE STATES ARE OFF IN ONLINE PLAY"); state_action = 0; }
+        if (act == 2 && net) { present_notify("RESTART IS OFF IN ONLINE PLAY"); act = 0; }
         if (state_action) {
             const char *path = state_slot_path(present_state_slot());
             bool ok = state_action == 3 ? state_save(path) : state_load(path);
             if (ok && state_action == 4 && adev) SDL_ClearQueuedAudio(adev);   /* no sound from before the load */
+            if (ok && state_action == 4) rewind_reset();
             char msg[200];
             snprintf(msg, sizeof msg, "%s FAILED: %s", state_action == 3 ? "SAVE" : "LOAD", state_error());
             present_state_done(state_action, ok, msg);
@@ -1248,6 +1711,7 @@ int main(int argc, char **argv)
         }
         if (act == 1) running = false;
         if (act == 5) { running = false; quit_all = true; }   /* QUIT LAUNCHER: the library closes as well */
+        if (act == 6) save_screenshot();
         if (act == 2) { running = false; restart = true; }
 
         {   /* diagnostics: NGL_PACE_LOG=1 prints rates every 5 s */
@@ -1269,8 +1733,21 @@ int main(int argc, char **argv)
             double now = now_ms();
             if (next > now) wait_until(next);
             else if (now - next > 100) next = now;
-        } else next = now_ms();
+        } else if (fast || (present_menu_active() && !net)) next = now_ms();
+        else if (emulate) {
+            /* 60 Hz mode with vsync: the screen paces. A vsync that stops waiting while a pass still takes more
+               than 0.6 of a refresh escapes the check above and let the game race (issue #52), so the game may
+               lead real time by at most two frames. A small lead decays, so a screen slightly faster than its
+               reported rate is never held back. */
+            double per = 1000.0 / run_hz, now = now_ms();
+            next += per;
+            double lead = next - now;
+            if (lead < -100) next = now;
+            else if (lead > 0 && lead < per) next -= 0.02 * lead;
+            if (lead > 2 * per) wait_until(next - 2 * per);
+        }
     }
+    if (net) netplay_end();
     plat_focus_before_close(!restart && !quit_all);   /* Windows: back to the library window (issue #40) */
     present_close();
     if (restart) {                                /* restart the game with the same arguments (new settings apply) */

@@ -1,4 +1,4 @@
-/* Callback pilot (generation 6), included only by recomp_rt.c. The translator chooses the
+/* Object-relative callbacks (library generation 7), included only by recomp_rt.c. The translator chooses the
  * operation at each producer. RAM is compared only as an integrity guard.
  * Keep event boundaries while the surrounding scheduler still uses cycles. */
 typedef struct {

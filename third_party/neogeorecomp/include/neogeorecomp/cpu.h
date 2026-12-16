@@ -30,6 +30,8 @@ typedef struct {
     uint8_t  x, n, z, v, c;
     uint8_t  s, t, ipl;
     uint8_t  stopped;   /* STOP executed; waits for an interrupt */
+    uint8_t  lead;      /* NGL: interrupt sampling of the instruction that ended at the last exit: IPL must be
+                           valid this many cycles before its end (fx68k); 255 = control flow (6 + refill wait) */
 } ng_cpu_t;
 
 #ifdef NGL_HOST_TABLE   /* NGL: Windows game library, the launcher hands over the addresses (ngl_host.h) */
@@ -254,6 +256,12 @@ static inline bool ng_divu(uint16_t s, uint32_t *dreg) {
         CPU.v = 1;
     }
     return true;
+}
+/* NGL: DIVS with a dividend >= 0 and a negative divisor samples IPL 2 cycles earlier (fx68k, 19 operand pairs),
+   unless the early overflow test ends it (|dividend| >> 16 >= |divisor|) */
+static inline int ng_divs_late(uint32_t dividend, uint16_t divisor16) {
+    int32_t a = (int32_t)dividend, b = (int16_t)divisor16;
+    return a >= 0 && b < 0 && ((uint32_t)a >> 16) < (uint32_t)-b;
 }
 static inline bool ng_divs(uint16_t s16, uint32_t *dreg) {
     int32_t s = (int16_t)s16;

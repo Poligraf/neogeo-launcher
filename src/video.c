@@ -6,6 +6,7 @@
  *   $8200       SCB3  Y/sticky/height
  *   $8400       SCB4  X */
 #include "ngcd.h"
+void ngl_irq_mark(int lvl, int pos);
 #include <string.h>
 #include <stdlib.h>
 static int watch_vram = -1;
@@ -133,12 +134,24 @@ void video_lspc_write(uint32_t a, uint16_t v)
         ng->vram_addr = (uint16_t)((ng->vram_addr & 0x8000) | ((ng->vram_addr + ng->vram_mod) & 0x7FFF));
         break;
     case 0x4: ng->vram_mod = v; break;
-    case 0x6: ng->lspc_mode = v; break;
+    case 0x6:
+        /* enable & carry clocks the interrupt latch: enabling while the carry stays high is a rising edge */
+        if (!(ng->lspc_mode & 0x10) && (v & 0x10) && ng->timer_carry) {
+            if (!(ng->irq_pending & (1 << IRQ_TIMER))) {
+                video_log_irq(pos / 2);
+                ngl_irq_mark(IRQ_TIMER, pos);
+            }
+            ng->irq_pending |= 1 << IRQ_TIMER;
+            cpu_update_irq();
+        }
+        ng->lspc_mode = v;
+        break;
     case 0x8: ng->timer_reload = (ng->timer_reload & 0xFFFF) | (uint32_t)v << 16; break;
     case 0xA:
         ng->timer_reload = (ng->timer_reload & 0xFFFF0000u) | v;
         if (ng->lspc_mode & 0x20) {     /* loaded 2 pixels after the write, see run_line_68k */
             ng->timer_count = pos / 2 + 2 + (int64_t)ng->timer_reload + 1;
+            NG_TIMER_LOADED();
             ngl_seg_request_break();
         }
         break;
@@ -415,8 +428,11 @@ static void render_sprites(int vpos)
 }
 
 /* end of line vpos: output it, render line vpos+1, parse line vpos+2 */
+bool ngl_video_skip;   /* rollback: frames run again are not drawn (nothing the CPU sees depends on it) */
+
 void video_line_end(int vpos, uint32_t *framebuf)
 {
+    if (ngl_video_skip) return;
     if (vpos >= FIRST_VIS_LINE && vpos < FIRST_VIS_LINE + SCREEN_H)
         video_render_line(vpos, &framebuf[(vpos - FIRST_VIS_LINE) * SCREEN_W]);
     int r = (vpos + 1) % LINES_PER_FRAME, p = (vpos + 2) % LINES_PER_FRAME;

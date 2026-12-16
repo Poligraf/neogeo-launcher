@@ -1,4 +1,4 @@
-/* Standalone Linux pilot tests. No game media or emulator cores required. */
+/* Standalone tests of the object-relative callbacks (src/static_callbacks.h). No game media or emulator cores required. */
 #include <assert.h>
 #include <setjmp.h>
 #include <stdlib.h>

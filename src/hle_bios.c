@@ -16,6 +16,7 @@
 #include "savestate.h"
 #include "platform.h"
 #include "miniz.h"
+#include "archive.h"
 void ngl_mus_set_stopped(int s);
 void ngl_mus_set_hle_sr(uint16_t sr);
 #include <string.h>
@@ -851,19 +852,21 @@ static void read_inputs(void)
         uint8_t *counter = &ng->ram[0x10FE88];
         wr32(counter, rd32(counter) + 1);
     }
-    uint8_t st = ng->in_status;
+    uint8_t st = ng->in_status, mask = 0xFF;
     if (ngl_ftc1b) {
         st = ftc1b_read_inputs();
-        RAM(BIOS_STATCHANGE_RAW) = (uint8_t)(st & ~RAM(BIOS_STATCURNT_RAW));
     } else {
         update_player(0, ng->in_p1);
         update_player(1, ng->in_p2);
-        if (ngl_mvs) st &= ST_P1START | ST_P2START;   /* an MVS has no select buttons */
+        if (ngl_mvs) mask = ST_P1START | ST_P2START;   /* an MVS has no select buttons */
     }
+    /* sp-s2 $C18542: the raw state and its new presses go to $10FEDC/$10FEDD unmasked, the masked copies to
+       $10FDAC/$10FDAD. Art of Fighting reads $10FEDD while paused (select resumes, $0075BC; issue #56). */
     uint8_t old = RAM(BIOS_STATCURNT_RAW);
-    RAM(BIOS_STATCURNT) = st;
-    RAM(BIOS_STATCHANGE) = (uint8_t)(st & ~old);
     RAM(BIOS_STATCURNT_RAW) = st;
+    RAM(BIOS_STATCHANGE_RAW) = (uint8_t)(st & ~old);
+    RAM(BIOS_STATCURNT) = st & mask;
+    RAM(BIOS_STATCHANGE) = (uint8_t)(st & ~old & mask);
     if (ngl_mvs) {
         mvs_coins();
         /* $C126B4 unlocks the backup RAM for the credits and locks it again at the end ($C121C6). Games depend
@@ -959,6 +962,7 @@ static void cdda_command(uint8_t cmd, uint8_t track)
             ng->cdda_pos = 0;
             ng->cdda_loop = (cmd & 3) == 0;
             ng->cdda_paused = false;
+            sound_cdda_flush();   /* no samples of the previous track */
         }
         break;
     }
@@ -1008,6 +1012,7 @@ static void cd_drive_commands(void)
     if (cmd == 6) {                        /* stop, C0C566 */
         ng->cdda_track = 0;
         ng->cdda_paused = false;
+        sound_cdda_flush();
         RAM(0x10F649) = 1;
         RAM(0x10F64B) = 1;
         RAM(CD_DRIVE_READ_CURSOR)++;
@@ -1561,16 +1566,15 @@ static bool eye_start(bool native_cpu)
    $C1F000-$C1F6FF as in sp-s2 (checked: sp-s2, sp-s, sp-e, the AES neo-epo). */
 static bool zip_find(const char *zip, uint32_t crc, uint8_t *out, size_t n)
 {
-    mz_zip_archive z;
-    memset(&z, 0, sizeof z);
-    if (!mz_zip_reader_init_file(&z, zip, 0)) return false;
+    ngl_archive *z = arc_open(zip);
+    if (!z) return false;
     bool ok = false;
-    for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z) && !ok; i++) {
-        mz_zip_archive_file_stat st;
-        if (!mz_zip_reader_file_stat(&z, i, &st) || st.m_crc32 != crc || st.m_uncomp_size != n) continue;
-        ok = mz_zip_reader_extract_to_mem(&z, i, out, n, 0);
+    for (unsigned i = 0; i < arc_count(z) && !ok; i++) {
+        arc_entry st;
+        if (!arc_stat(z, i, &st) || st.crc != crc || st.size != n) continue;
+        ok = arc_extract_to(z, i, out, n);
     }
-    mz_zip_reader_end(&z);
+    arc_close(z);
     return ok;
 }
 
@@ -1607,7 +1611,7 @@ void hle_load_cart_bios(const char *game_zip)
 {
     static const struct { uint32_t crc; const char *name; } known[] = {
         { 0x9036D879, "sp-s2.sp1" }, { 0xC7F2FA45, "sp-s.sp1" }, { 0x2723A5B5, "sp-e.sp1" }, { 0xD27A71F1, "neo-epo.bin" } };
-    char dir[1024], cand[3][1100];
+    char dir[1024], cand[5][1100];
     snprintf(dir, sizeof dir, "%s", game_zip);
     char *sl = strrchr(dir, '/');
 #ifdef _WIN32
@@ -1617,12 +1621,14 @@ void hle_load_cart_bios(const char *game_zip)
     snprintf(cand[0], sizeof cand[0], "%s", game_zip);
     snprintf(cand[1], sizeof cand[1], "%sneogeo.zip", dir);
     snprintf(cand[2], sizeof cand[2], "%saes.zip", dir);
+    snprintf(cand[3], sizeof cand[3], "%sneogeo.7z", dir);
+    snprintf(cand[4], sizeof cand[4], "%saes.7z", dir);
     static uint8_t rom[0x20000];
     eye_bios_ok = false;
     for (unsigned k = 0; k < sizeof known / sizeof *known && !eye_bios_ok; k++)
-        for (int c = 0; c < 4 && !eye_bios_ok; c++) {
+        for (int c = 0; c < 6 && !eye_bios_ok; c++) {
             static const char *const loose[] = { "sp-s2.sp1", "sp-s.sp1", "sp-e.sp1", "neo-epo.sp1", "neo-epo.bin", NULL };
-            if (c < 3 ? !zip_find(cand[c], known[k].crc, rom, sizeof rom) : !loose_find(dir, loose, known[k].crc, rom, sizeof rom)) continue;
+            if (c < 5 ? !zip_find(cand[c], known[k].crc, rom, sizeof rom) : !loose_find(dir, loose, known[k].crc, rom, sizeof rom)) continue;
             for (size_t i = 0; i < sizeof rom; i += 2) for (int m = 0; m < 4; m++) {   /* words are stored LE */
                 ng->bios[m * 0x20000 + i] = rom[i + 1];
                 ng->bios[m * 0x20000 + i + 1] = rom[i];
@@ -1630,10 +1636,10 @@ void hle_load_cart_bios(const char *game_zip)
             wr16(&ng->bios[EYE_PARK & 0x7FFFF], 0x4E72); wr16(&ng->bios[(EYE_PARK & 0x7FFFF) + 2], 0x2700);
             ng->have_bios = true;
             eye_bios_ok = true;
-            port_log("BIOS: %s from %s (eye-catcher, data tables)\n", known[k].name, c < 3 ? cand[c] : "the ROM folder");
+            port_log("BIOS: %s from %s (eye-catcher, data tables)\n", known[k].name, c < 5 ? cand[c] : "the ROM folder");
         }
     eye_have_sfix = false;
-    for (int c = 0; c < 3 && !eye_have_sfix; c++) eye_have_sfix = zip_find(cand[c], 0xC2EA0CFD, eye_sfix, sizeof eye_sfix);
+    for (int c = 0; c < 5 && !eye_have_sfix; c++) eye_have_sfix = zip_find(cand[c], 0xC2EA0CFD, eye_sfix, sizeof eye_sfix);
     static const char *const sfix_names[] = { "sfix.sfix", "sfix.sfx", NULL };
     if (!eye_have_sfix) eye_have_sfix = loose_find(dir, sfix_names, 0xC2EA0CFD, eye_sfix, sizeof eye_sfix);
     /* the zoom table ROM 000-lo.lo (128 KiB, the first 64 KiB are used) when the set has none: same places */
@@ -1641,7 +1647,7 @@ void hle_load_cart_bios(const char *game_zip)
     if (!cart_have_lo) {
         static uint8_t lo[0x20000];
         static const char *const lo_names[] = { "000-lo.lo", NULL };
-        for (int c = 1; c < 3 && !cart_have_lo; c++) cart_have_lo = zip_find(cand[c], 0x5A86CFF2, lo, sizeof lo);
+        for (int c = 1; c < 5 && !cart_have_lo; c++) cart_have_lo = zip_find(cand[c], 0x5A86CFF2, lo, sizeof lo);
         if (!cart_have_lo) cart_have_lo = loose_find(dir, lo_names, 0x5A86CFF2, lo, sizeof lo);
         if (cart_have_lo) memcpy(ng->zoomy, lo, sizeof ng->zoomy);
     }

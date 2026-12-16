@@ -49,7 +49,7 @@ import functools as _ft
 def is_cartridge(path):
     """.neo files and cartridge set ZIPs; a ZIP holding a CUE sheet or ISO image is a CD (disc.c)."""
     low = path.lower()
-    if low.endswith('.neo'):
+    if low.endswith(('.neo', '.7z')):   # 7z: cartridge sets only
         return True
     if not low.endswith('.zip'):
         return False
@@ -213,7 +213,7 @@ def z80_table(a, work):
             z80.generate_cd(files, Path(out + '.new'))
     os.replace(out + '.new', out)
 
-def build(work, mods, jobs, generation=3, callbacks=False):
+def build(work, mods, jobs, generation=3):
     gen = os.path.join(work, 'gen')
     srcs = []
     for i, m in enumerate(mods):
@@ -221,26 +221,21 @@ def build(work, mods, jobs, generation=3, callbacks=False):
     z80_source = os.path.join(gen, 'z80_game.c')
     if os.path.exists(z80_source):
         srcs.append(z80_source)
-    if callbacks:
-        for i in range(len(mods)):
-            header = os.path.join(gen, f'm{i}', f'm{i}_recomp_common.h')
-            with open(header) as source:
-                if '#define NGL_CALLBACK_ABI 6' not in source.read().splitlines():
-                    raise ValueError('Use m68krecomp built with NGL_STATIC_CALLBACKS')
-        generation = 6
+    for i in range(len(mods)):              # object-relative callbacks (src/static_callbacks.h)
+        header = os.path.join(gen, f'm{i}', f'm{i}_recomp_common.h')
+        with open(header) as source:
+            if '#define NGL_CALLBACK_ABI 6' not in source.read().splitlines():
+                raise ValueError('m68krecomp does not match this launcher (callback ABI)')
     with open(os.path.join(gen, 'modules.c'), 'w') as f:
         f.write('/* Generated - do not commit */\n#include "recomp_rt.h"\n')
         for i, _ in enumerate(mods):
             f.write(f'extern const ng_func_entry_t m{i}_ng_recomp_table[]; extern const size_t m{i}_ng_recomp_count;\n')
-            if callbacks:
-                f.write(f'extern const ngl_callback_edge_t m{i}_callback_edges[]; extern const size_t m{i}_callback_count;\n')
+            f.write(f'extern const ngl_callback_edge_t m{i}_callback_edges[]; extern const size_t m{i}_callback_count;\n')
         f.write('const ngl_module_t ngl_modules[] = {\n')
         for i, m in enumerate(mods):
-            edges = f', m{i}_callback_edges, &m{i}_callback_count' if callbacks else ''
+            edges = f', m{i}_callback_edges, &m{i}_callback_count'
             f.write(f'  {{"{m["name"]}", 0x{m["base"]:06x}, 0x{m["size"]:x}, 0x{m["hash"]}u, m{i}_ng_recomp_table, &m{i}_ng_recomp_count{edges}}},\n')
         f.write('};\nconst int ngl_nmodules = %d;\n' % len(mods))
-        if not callbacks:
-            f.write('const int ngl_ram_ops = %d;\n' % stub_opcodes(mods))
         f.write('const int ngl_lib_generation = %d;\n' % generation)
         if WIN:   # host table and name lookup for the DLL (rt/ngl_host.h)
             f.write('#include "ngl_host_impl.h"\n')
@@ -250,8 +245,7 @@ def build(work, mods, jobs, generation=3, callbacks=False):
             if os.path.exists(z80_source):
                 f.write('#include "z80_game.h"\nextern const Z80GameTable ngl_z80_game;\n')
             f.write('static const ngl_sym_t ngl_syms[] = {\n  {"ngl_modules", ngl_modules}, {"ngl_nmodules", &ngl_nmodules},\n'
-                    + ('' if callbacks else '  {"ngl_ram_ops", &ngl_ram_ops},')
-                    + ' {"ngl_lib_generation", &ngl_lib_generation},\n')
+                    + '  {"ngl_lib_generation", &ngl_lib_generation},\n')
             if os.path.exists(z80_source):
                 f.write('  {"ngl_z80_game", &ngl_z80_game},\n')
             for i, m in enumerate(mods):
@@ -272,8 +266,6 @@ def build(work, mods, jobs, generation=3, callbacks=False):
         obj = src[:-2] + '.o'
         if os.path.exists(obj) and os.path.getmtime(obj) > max(os.path.getmtime(src), hdr_time): return obj
         flags = (['-w', '-DNGL_HOST_TABLE'] if WIN else ['-O1', '-pipe', '-fPIC', '-w']) + WAIT_FLAGS
-        if callbacks:
-            flags.append('-DNGL_STATIC_CALLBACKS')
         for attempt in range(3):
             if attempt == 2: serial.acquire()   # last try: one retrying compiler at a time
             try:
@@ -328,24 +320,10 @@ def build(work, mods, jobs, generation=3, callbacks=False):
 # in src/recomp_rt.h must match). 1: libraries without generation.txt; 2: 68000 strict from media alone (0.19);
 # 3: operand-only pointer scan entries are weak (0.19).
 # 4: media-only libraries with static Z80 tables and no training.
-LIB_GENERATION = 4  # Generation 6 is reserved for the isolated Linux callback pilot.
-
-RAM_OPS = {0x4E71: 1, 0x4EF9: 2, 0x4EB9: 4, 0x4E75: 8, 0x4E73: 16}
-
-def stub_opcodes(mods):
-    """Stub instructions the program writes as constants (World Heroes $00F2EA: move.w #$4EB9,$60E6(a5) with a5
-    a player object; Sengoku 2: move.w #$4EF9,$5814(a5)): MOVE.W #op or MOVE.L #op<<16|x to memory, for nop,
-    jmp/jsr abs.L, rts and rte. The strict mode executes these opcodes in RAM directly and only these
-    (bit mask 1 nop, 2 jmp, 4 jsr, 8 rts, 16 rte; the targets still need translated entries)."""
-    mask = 0
-    for m in mods:
-        if 'ram' in m: continue
-        data = open(m['path'], 'rb').read()
-        for at in range(0, len(data) - 4, 2):
-            op = data[at] << 8 | data[at + 1]
-            if op & 0xF03F in (0x303C, 0x203C) and (op >> 6) & 7 > 1:      # move.w/l #imm,<memory>
-                mask |= RAM_OPS.get(data[at + 2] << 8 | data[at + 3], 0)
-    return mask
+# 5: interrupt sampling point per instruction as in fx68k (CPU.lead).
+# 6: used by the former callback pilot (never shipped).
+# 7: object-relative callbacks replace the RAM stubs (compiled callback edges, no RAM instruction runs).
+LIB_GENERATION = 7
 
 def stored_bytes(mods, path):
     """Bytes the program stores to with MOVE.B/W/L Dn/An/#imm to an absolute address (Cyber-Lip CD $0722C8:
@@ -587,6 +565,64 @@ def copied_code(rom):
             out += value.to_bytes(size, 'big')
         found.append((source, address, bytes(out)))
 
+    # Copies that end after storing a zero word (KOF '98 MVS $0F6290: lea src(pc),a0 / lea $10FC00,a1 /
+    # movea.l a0,a3 / movea.l a1,a2 / move.w (a0)+,d0 / rol.w #2,d0 / move.w d0,(a1)+ / bne loop, then
+    # move.l a2,-(a7) / rts into the copy). Up to two MOVEA.L copies of the pointers may precede the loop;
+    # the code after it must enter the destination: JSR/JMP dst.L, JSR/JMP (An) or MOVE.L An,-(A7) / RTS
+    # with An holding dst. The words are decoded with the loop's constant transforms on the ROM bytes.
+    def word_transform(pc, reg):
+        op = w(pc)
+        if (op & 0xF000) == 0xE000 and (op >> 6) & 3 == 1 and not op & 0x20 and (op & 7) == reg and (op >> 3) & 3 in (1, 3):
+            n = (op >> 9) & 7 or 8
+            return (('lsr', 'lsl', 'ror', 'rol')[((op >> 3) & 3 == 3) * 2 + ((op >> 8) & 1)], n), 2
+        imm = {0x0A40: 'eor', 0x0640: 'add', 0x0440: 'sub'}
+        if (op & 0xFFF8) in imm and (op & 7) == reg: return (imm[op & 0xFFF8], w(pc + 2)), 4
+        if op == 0x4640 | reg: return ('not', 0), 2
+        return None, 0
+    for at in opcode_offsets(rom, b"[\x41-\x4f]", 16):
+        op = w(at)
+        if op & 0xF1FF != 0x41FA: continue
+        x = (op >> 9) & 7
+        source = at + 2 + struct.unpack('>h', rom[at + 2:at + 4])[0]
+        pc = at + 4
+        if w(pc) & 0xF1FF != 0x41F9: continue
+        z = (w(pc) >> 9) & 7
+        address = int.from_bytes(rom[pc + 2:pc + 6], 'big') & 0xFFFFFF; pc += 6
+        if z == x or not WRAM_LO <= address < WRAM_HI or address & 1 or source & 1 or not 0 <= source < len(rom): continue
+        holders = {z}
+        for _ in range(2):                                  # movea.l Ax,An / movea.l Az,Am
+            if w(pc) & 0xF1F8 == 0x2048 and w(pc) & 7 in (x, z):
+                if w(pc) & 7 == z: holders.add((w(pc) >> 9) & 7)
+                pc += 2
+        loop = pc
+        if w(pc) & 0xF1F8 != 0x3018 or w(pc) & 7 != x: continue
+        k = (w(pc) >> 9) & 7; pc += 2
+        body = []
+        while len(body) < 4:
+            step, n = word_transform(pc, k)
+            if not step: break
+            body.append(step); pc += n
+        if w(pc) != (0x30C0 | z << 9 | k): continue
+        pc += 2
+        if w(pc) >> 8 != 0x66 or pc + 2 + int.from_bytes(rom[pc + 1:pc + 2], 'big', signed=True) != loop: continue
+        pc += 2
+        enters = False
+        for q in range(pc, pc + 12, 2):
+            op = w(q)
+            if op in (0x4EB9, 0x4EF9) and int.from_bytes(rom[q + 2:q + 6], 'big') & 0xFFFFFF == address: enters = True
+            elif op & 0xFFF8 in (0x4E90, 0x4ED0) and op & 7 in holders: enters = True
+            elif op & 0xFFF8 == 0x2F08 and op & 7 in holders and w(q + 2) == 0x4E75: enters = True
+            if enters: break
+        if not enters: continue
+        out, i = bytearray(), source
+        while i + 2 <= len(rom) and address + len(out) < WRAM_HI:
+            value = int.from_bytes(rom[i:i + 2], 'big')
+            for step in body: value = transform(step, value, 16)
+            out += value.to_bytes(2, 'big'); i += 2
+            if not value: break
+        if out[-2:] == b'\0\0' and len(out) > 2:
+            found.append((source, address, bytes(out)))
+
     # Recognize the complete loop before searching the source for its delimiter.
     # No guest PC, simulated register file or execution of the copying routine.
     bases = global_bases(rom)
@@ -811,7 +847,7 @@ def build_cart_from_media(a, work, prg):
     mods = generate(work, prg, loads, set(), a, 'media', ram_modules)
     if a.generate_only:                   # coverage checks read the dispatch tables in gen/
         print('Generated:', os.path.join(work, 'gen')); return
-    print('Done:', build(work, mods, a.jobs, LIB_GENERATION, a.static_callbacks))
+    print('Done:', build(work, mods, a.jobs, LIB_GENERATION))
 
 def ram_code_modules(images, prg, prefix):
     """Code the program copies or stores into work RAM, as byte-guarded RAM modules. Copies and constant
@@ -951,7 +987,7 @@ def build_cd_from_media(a, work, prg):
     mods = generate(work, prg, loads, set(), a, 'media', ram_modules)
     if a.generate_only:                   # coverage checks read the dispatch tables in gen/
         print('Generated:', os.path.join(work, 'gen')); return
-    print('Done:', build(work, mods, a.jobs, LIB_GENERATION, a.static_callbacks))
+    print('Done:', build(work, mods, a.jobs, LIB_GENERATION))
 
 def main():
     ap = argparse.ArgumentParser()
@@ -965,8 +1001,6 @@ def main():
     mode.add_argument('--profile-build', action='store_true', help='developer build only: train with reference CPUs')
     mode.add_argument('--media-only', action='store_true',
                     help='build from the CD IPL or cartridge ROM without profiling the game')
-    ap.add_argument('--static-callbacks', action='store_true',
-                    help='callback pilot, requires a fresh explicit work directory and matching AOT tools')
     ap.add_argument('--generate-only', action='store_true',
                     help='with --media-only: translate to C but do not compile (coverage checks)')
     ap.add_argument('--cd-ram', action='append', type=cd_ram_location, default=[], metavar='FILE@ADDRESS',
@@ -979,9 +1013,6 @@ def main():
     a = ap.parse_args()
     if not (a.profile_build or a.learn or a.rebuild_only):
         a.media_only = True
-    if a.static_callbacks and (not a.media_only or a.generate_only or not a.work or
-                               os.path.exists(os.path.join(a.work, 'gen'))):
-        ap.error('--static-callbacks requires media-only and a fresh --work directory')
     if a.split_writable and (a.fast or a.rebuild_only):
         ap.error('--split-writable requires exact code generation')
     cartridge = is_cartridge(a.disc)

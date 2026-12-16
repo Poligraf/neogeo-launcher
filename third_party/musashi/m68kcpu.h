@@ -886,7 +886,9 @@ extern jmp_buf m68ki_aerr_trap;
 #define USE_CYCLES(A)    m68ki_remaining_cycles -= (A)
 #define SET_CYCLES(A)    m68ki_remaining_cycles = A
 #define GET_CYCLES()     m68ki_remaining_cycles
-#define USE_ALL_CYCLES() m68ki_remaining_cycles %= CYC_INSTRUCTION[REG_IR]
+/* NGL: a loop onto itself skips its iterations only without interrupt sampling (each iteration samples IPL) */
+extern int (*ngl_irq_hook)(int lead);
+#define USE_ALL_CYCLES() do { if (!ngl_irq_hook) m68ki_remaining_cycles %= CYC_INSTRUCTION[REG_IR]; } while (0)
 
 
 
@@ -1068,6 +1070,8 @@ static inline int ngl_divs_cycles(unsigned dividend, int divisor)
 {
 	int dd = (int)(dividend & 0xFFFFFFFF), dv = (short)divisor, mc = 6, i;
 	unsigned add = dd < 0 ? 0u - (unsigned)dd : (unsigned)dd, adv = dv < 0 ? (unsigned)-dv : (unsigned)dv, aq;
+	extern int ngl_divs_late;	/* interrupt sampling 2 cycles earlier (fx68k), see cpu.h ng_divs_late */
+	ngl_divs_late = dd >= 0 && dv < 0 && (add >> 16) < adv;
 	if (dd < 0) mc++;
 	if ((add >> 16) >= adv) return (mc + 2) * 2;
 	aq = add / adv;
@@ -1649,12 +1653,10 @@ static inline void m68ki_set_sr_noint_nosp(uint value)
 }
 
 /* Set the status register and check for interrupts */
-extern int ngl_irq_delay_on, ngl_irq_delay;
 static inline void m68ki_set_sr(uint value)
 {
 	m68ki_set_sr_noint(value);
-	if (ngl_irq_delay_on && !CPU_STOPPED) ngl_irq_delay = 2;	/* NGL: taken after the next instruction */
-	else m68ki_check_interrupts();
+	m68ki_check_interrupts();
 }
 
 

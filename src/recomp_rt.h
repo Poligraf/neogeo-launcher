@@ -6,15 +6,11 @@
 #include <stdbool.h>
 #include <neogeorecomp/neogeo.h>
 
-#ifdef NGL_STATIC_CALLBACKS
-#define NGL_LIB_GENERATION 6
+#define NGL_LIB_GENERATION 7  /* tools/recomp_ngcd.py LIB_GENERATION */
 typedef struct {
     uint32_t writer, offset, source, target;
     ng_func_t producer, entry;
 } ngl_callback_edge_t;
-#else
-#define NGL_LIB_GENERATION 4  /* tools/recomp_ngcd.py */
-#endif
 
 /* A translated program module (one file at a fixed load address). */
 typedef struct {
@@ -22,10 +18,8 @@ typedef struct {
     uint32_t base, size, hash;      /* load address, size, FNV-1a hash of the content */
     const ng_func_entry_t *table;   /* entries */
     const size_t *count;            /* number of entries (pointer, since only known at link time) */
-#ifdef NGL_STATIC_CALLBACKS
     const ngl_callback_edge_t *edges;
     const size_t *edge_count;
-#endif
 } ngl_module_t;
 
 void     recomp_init(void);
@@ -40,6 +34,8 @@ int      recomp_learned_new(void);                   /* new entries in this run 
 void     recomp_on_load(const char *name, uint32_t offset, const uint8_t *data, size_t size);
 int      recomp_run_to(int pos);
 void     recomp_line_begin(void);
+void     recomp_irq_at(int lvl, int pos);   /* IPL of level lvl valid from cycle pos of the current line */
+void     recomp_irq_reset_times(void);
 int      recomp_line_now(void);
 void     recomp_stats(void);
 void     recomp_enable_verify(void);

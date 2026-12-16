@@ -222,21 +222,16 @@ bool adpcm_a_channel::clock()
 template<int NumOutputs>
 void adpcm_a_channel::output(ymfm_output<NumOutputs> &output) const
 {
-	// volume combines instrument and total levels
-	int vol = (m_regs.ch_instrument_level(m_choffs) ^ 0x1f) + (m_regs.total_level() ^ 0x3f);
-
-	// if combined is maximum, don't add to outputs
-	if (vol >= 63)
+	// NGL: attenuation in 0.75 dB steps as in the YM2610 datasheet, computed like the jt10 of the MiSTer
+	// NeoGeo core (jt10_adpcm_gain.v): db = instrument level + total level (both inverted), linear factor
+	// lin[db & 7] / 512 (512 * 10^(-0.75 k / 20), rounded), then a right shift by db >> 3; muted from db 64
+	// on. The caller scales the sum of the channels (ym2610::clock_fm_and_adpcm).
+	static int16_t const s_lin[8] = { 512, 470, 431, 395, 362, 332, 305, 280 };
+	int db = (m_regs.ch_instrument_level(m_choffs) ^ 0x1f) + (m_regs.total_level() ^ 0x3f);
+	if (db >= 64)
 		return;
-
-	// convert into a shift and a multiplier
-	// QUESTION: verify this from other sources
-	int8_t mul = 15 - (vol & 7);
-	uint8_t shift = 4 + 1 + (vol >> 3);
-
-	// m_accumulator is a 12-bit value; shift up to sign-extend;
-	// the downshift is incorporated into 'shift'
-	int16_t value = ((int16_t(m_accumulator << 4) * mul) >> shift) & ~3;
+	int32_t pcm = int16_t(m_accumulator << 4) >> 4;        // 12-bit signed
+	int32_t value = ((pcm * s_lin[db & 7]) >> 9) >> (db >> 3);
 
 	// apply to left/right as appropriate
 	if (NumOutputs == 1 || m_regs.ch_pan_left(m_choffs))

@@ -52,7 +52,18 @@ struct Settings {
     bool shader_on = false;
     std::string shader;           /* .slangp preset, "bundled:<path>" for the shipped ones */
     ShaderParams shader_params;   /* parameter overrides for that preset */
+    int net_port = 7000;          /* online play: UDP port of this side */
+    std::string net_host;         /* online play: the host last joined (address or name, with :port if not 7000) */
+    int net_delay = 2;            /* online play: input delay in frames */
+    bool net_code = false;        /* online play: connect by codes (ICE) instead of the host's address */
+    std::string net_stun = "stun.cloudflare.com:3478";   /* online play by codes: asked for the public address */
     NglInputMap input;            /* controls for all players */
+    std::string pad_id[NGI_PLAYERS];   /* gamepad of each player (SDL GUID), empty = next free one in connection order */
+    std::string pad_label[NGI_PLAYERS];/* its name, shown while it is not connected */
+    int menu_combo = 0;           /* gamepad combination for the in-game menu: 0 Select+Start or Home, 1 Select+Start,
+                                     2 Home, 3 L3+R3 */
+    int run_ahead = 0;            /* frames run ahead to hide the game's own input lag (0 off, 1-2) */
+    bool rewind = false;          /* keep the last seconds for rewinding (hold the rewind key) */
     Settings() { ngl_input_defaults(&input); }
 };
 

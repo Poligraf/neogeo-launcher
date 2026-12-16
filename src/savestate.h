@@ -24,19 +24,21 @@ extern "C" {
 typedef struct ngstate ngstate_t;
 void st_io(ngstate_t *s, void *p, size_t n);
 bool st_saving(const ngstate_t *s);
+bool st_fast(const ngstate_t *s);         /* rollback state (state_keep/state_put_back) */
 bool st_more(const ngstate_t *s);         /* saving, or data left to load (optional tails) */
+uint32_t st_peek_tag(const ngstate_t *s);  /* loading: the next 4 bytes as a tag, 0 at the end */
 void st_fail(ngstate_t *s);               /* the data does not fit: abort the load */
+void st_fail_callbacks(ngstate_t *s);     /* older state without the callback record of a game that needs it */
 #define ST_IO(s, v) st_io((s), &(v), sizeof(v))
 
 /* module hooks */
 void recomp_state(ngstate_t *s);
-#ifdef NGL_STATIC_CALLBACKS
 #define NGL_CALLBACK_TAG 0x3542434eu  /* NCB5 */
 void recomp_callback_state(ngstate_t *s, bool present);
-#endif
 void recomp_state_loaded(void);           /* after everything else is restored: rebuild the dispatch tables */
 void sound_state(ngstate_t *s);
 void sound_state_tail(ngstate_t *s);
+void sound_resampler_state(ngstate_t *s);
 void sound_z80_aot_state(ngstate_t *s);
 void hle_state(ngstate_t *s);
 void hle_state_tail(ngstate_t *s);
@@ -51,7 +53,12 @@ bool state_save(const char *path);
 bool state_load(const char *path);
 int state_load_latest(void);             /* slot number, 0 if no matching slot, -1 if loading failed */
 bool state_info(const char *path, time_t *when);   /* false: empty slot or unusable file */
-const char *state_error(void);            /* reason of the last failure */
+const char *state_error(void);
+/* rollback: the state in memory, uncompressed, without what never changes during play (BIOS, zoom table,
+   memory card, the CD-only memory on a cartridge) and without the picture; only for this session.
+   buf/cap are reused between calls */
+bool state_keep(uint8_t **buf, size_t *size, size_t *cap);
+bool state_put_back(const uint8_t *buf, size_t size);            /* reason of the last failure */
 
 #ifdef __cplusplus
 }

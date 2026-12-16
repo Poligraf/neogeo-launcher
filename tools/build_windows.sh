@@ -101,6 +101,10 @@ cp "$ROOT/third_party/chips/LICENSE" "$PKG/licenses/chips-LICENSE.txt"
 cp "$ROOT/third_party/ymfm/LICENSE" "$PKG/licenses/ymfm-LICENSE.txt"
 cp "$ROOT/third_party/libchdr/LICENSE.txt" "$PKG/licenses/libchdr-LICENSE.txt"
 cp "$ROOT/third_party/imgui/LICENSE.txt" "$PKG/licenses/imgui-LICENSE.txt"
+cp "$ROOT/third_party/lzma/lzma-sdk.txt" "$PKG/licenses/lzma-sdk.txt"
+cp "$ROOT/third_party/gekkonet/LICENSE" "$PKG/licenses/gekkonet-LICENSE.txt"
+cp "$ROOT/third_party/gekkonet/thirdparty/zpp/LICENSE" "$PKG/licenses/zpp_bits-LICENSE.txt"
+cp "$ROOT/third_party/libjuice/LICENSE" "$PKG/licenses/libjuice-LICENSE.txt"
 cp "$ROOT/third_party/dr_libs/LICENSE" "$PKG/licenses/dr_mp3-LICENSE.txt"
 if [ -f "$PKG/librashader.dll" ]; then
     for f in "$ROOT"/build/deps/librashader-librashader-v*/LICENSE.md; do [ -f "$f" ] && cp "$f" "$PKG/licenses/librashader-LICENSE-MPL-2.0.md"; done

@@ -14,13 +14,6 @@ endif()
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
 option(NGL_REFERENCE_CPUS "Developer build with CPU interpreters for differential testing" OFF)
-option(NGL_STATIC_CALLBACKS "Developer pilot for object-relative callbacks (library generation 6)" OFF)
-if(NGL_STATIC_CALLBACKS)
-  if(NGL_REFERENCE_CPUS)
-    message(FATAL_ERROR "Static callbacks require an AOT build")
-  endif()
-  add_compile_definitions(NGL_STATIC_CALLBACKS)
-endif()
 set(NGL_Z80_GAME_SOURCE "" CACHE FILEPATH "Local tests only: static Z80 table of one cartridge (tools/recomp_z80.py)")
 
 # --- Musashi: m68kops.c/h are generated from m68k_in.c -------------------
@@ -68,6 +61,46 @@ set(MINIZ_STDIO ON CACHE BOOL "" FORCE)
 set(MINIZ_DEFLATE_APIS ON CACHE BOOL "" FORCE)
 add_subdirectory(third_party/libchdr EXCLUDE_FROM_ALL)
 
+# --- LZMA SDK 7z decoder (public domain): cartridge sets packed as .7z -------
+set(LZMA7Z ${CMAKE_SOURCE_DIR}/third_party/lzma)
+# GekkoNet (rollback for online play, BSD-2-Clause; bundles zpp_bits, MIT), without its asio UDP adapter: the
+# launcher brings its own socket (src/netplay.c)
+file(GLOB GEKKONET_SRC ${CMAKE_SOURCE_DIR}/third_party/gekkonet/src/*.cpp)
+add_library(gekkonet STATIC ${GEKKONET_SRC})
+set_target_properties(gekkonet PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS ON
+                      CXX_SCAN_FOR_MODULES OFF)
+target_include_directories(gekkonet PUBLIC ${CMAKE_SOURCE_DIR}/third_party/gekkonet/include
+                           PRIVATE ${CMAKE_SOURCE_DIR}/third_party/gekkonet/include/private
+                                   ${CMAKE_SOURCE_DIR}/third_party/gekkonet/thirdparty)
+target_compile_definitions(gekkonet PUBLIC GEKKONET_STATIC GEKKONET_NO_ASIO)
+target_compile_options(gekkonet PRIVATE -w)
+if(WIN32)
+  target_link_libraries(gekkonet PUBLIC ws2_32)
+endif()
+
+# libjuice (ICE/STUN for online play without port forwarding, MPL-2.0), static, without its server part
+file(GLOB LIBJUICE_SRC ${CMAKE_SOURCE_DIR}/third_party/libjuice/src/*.c)
+add_library(juice STATIC ${LIBJUICE_SRC})
+target_include_directories(juice PUBLIC ${CMAKE_SOURCE_DIR}/third_party/libjuice/include
+                           PRIVATE ${CMAKE_SOURCE_DIR}/third_party/libjuice/include/juice)
+target_compile_definitions(juice PUBLIC JUICE_STATIC PRIVATE NO_SERVER USE_NETTLE=0 RELEASE=1)
+target_compile_options(juice PRIVATE -w)
+if(WIN32)
+  target_compile_definitions(juice PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+  target_link_libraries(juice PUBLIC ws2_32 bcrypt)
+else()
+  find_package(Threads REQUIRED)
+  target_link_libraries(juice PUBLIC Threads::Threads)
+endif()
+
+add_library(lzma7z STATIC ${LZMA7Z}/7zAlloc.c ${LZMA7Z}/7zArcIn.c ${LZMA7Z}/7zBuf.c ${LZMA7Z}/7zBuf2.c
+  ${LZMA7Z}/7zCrc.c ${LZMA7Z}/7zCrcOpt.c ${LZMA7Z}/7zDec.c ${LZMA7Z}/7zStream.c ${LZMA7Z}/Bcj2.c ${LZMA7Z}/Bra.c
+  ${LZMA7Z}/Bra86.c ${LZMA7Z}/BraIA64.c ${LZMA7Z}/CpuArch.c ${LZMA7Z}/Delta.c ${LZMA7Z}/Lzma2Dec.c
+  ${LZMA7Z}/LzmaDec.c ${LZMA7Z}/Ppmd7.c ${LZMA7Z}/Ppmd7Dec.c)
+target_include_directories(lzma7z PUBLIC ${LZMA7Z})
+target_compile_definitions(lzma7z PUBLIC Z7_PPMD_SUPPORT Z7_EXTRACT_ONLY)
+target_compile_options(lzma7z PRIVATE -w)
+
 # --- Dear ImGui (MIT): library frontend --------------------------------------
 set(IMGUI ${CMAKE_SOURCE_DIR}/third_party/imgui)
 add_library(imgui STATIC ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp
@@ -78,7 +111,7 @@ target_compile_options(imgui PRIVATE -w)
 
 # --- Port ------------------------------------------------------------------
 add_executable(neogeo-launcher
-  src/main.c src/bus68k.c src/hle_bios.c src/video.c src/disc.c src/cart.c src/cart_prot.c src/sound.cpp
+  src/main.c src/netplay.c src/rewind.c src/bus68k.c src/hle_bios.c src/video.c src/disc.c src/archive.c src/cart.c src/cart_prot.c src/sound.cpp
   src/recomp_rt.c src/savestate.c src/gui.cpp src/datfile.cpp src/settings.cpp src/neoui.cpp src/controls_ui.cpp src/present.cpp src/fullscreen.cpp
   src/platform.c third_party/neogeorecomp/src/cpu.c)
 target_compile_definitions(neogeo-launcher PRIVATE NGL_VERSION="${NGL_VERSION}")
@@ -109,10 +142,10 @@ if(WIN32)
   # no console window; UTF-8 code page and icon from the resource file; runtime DLLs of MinGW linked in
   target_sources(neogeo-launcher PRIVATE packaging/windows/neogeo-launcher.rc)
   find_library(NGL_SDL2_IMPLIB NAMES libSDL2.dll.a REQUIRED)       # import library: SDL2.dll ships next to the .exe
-  target_link_libraries(neogeo-launcher PRIVATE ymfm chdr-static miniz imgui OpenGL::GL ${NGL_SDL2_IMPLIB} winmm)
+  target_link_libraries(neogeo-launcher PRIVATE gekkonet juice ymfm chdr-static miniz lzma7z imgui OpenGL::GL ${NGL_SDL2_IMPLIB} winmm)
   target_link_options(neogeo-launcher PRIVATE -mwindows -static)   # only SDL2.dll and system DLLs stay dynamic
 else()
-  target_link_libraries(neogeo-launcher PRIVATE ymfm chdr-static miniz imgui OpenGL::GL ${CMAKE_DL_LIBS} ${SDL2_LIBRARIES} m)
+  target_link_libraries(neogeo-launcher PRIVATE gekkonet juice ymfm chdr-static miniz lzma7z imgui OpenGL::GL ${CMAKE_DL_LIBS} ${SDL2_LIBRARIES} m)
 endif()
 target_compile_options(neogeo-launcher PRIVATE -Wall -Wno-unused-function)
 # Generated game libraries access runtime symbols (ng_cpu, bus_read*, ...)
@@ -133,7 +166,8 @@ add_executable(m68krecomp
   ${NGR}/tools/m68krecomp/main.c ${NGR}/tools/m68krecomp/decode.c
   ${NGR}/tools/m68krecomp/emit.c ${NGR}/tools/m68krecomp/recomp.c
   ${NGR}/src/romload.c ${NGL_CYCLES})
-target_include_directories(m68krecomp PRIVATE ${MUSASHI} ${CMAKE_BINARY_DIR} ${NGR}/include ${NGR}/src ${NGR}/tools/m68krecomp)
+target_include_directories(m68krecomp PRIVATE ${MUSASHI} ${CMAKE_BINARY_DIR} ${NGR}/include ${NGR}/src ${NGR}/tools/m68krecomp
+                           ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(m68krecomp PRIVATE m)
 if(WIN32)
   target_link_options(m68krecomp PRIVATE -static)

@@ -61,8 +61,15 @@ static PFNGLBLITFRAMEBUFFERPROC p_glBlitFramebuffer;
 #include <vector>
 
 #include "savestate.h"
+#include "rewind.h"
 
 extern "C" {
+void present_set_status(const char *s);
+bool present_screenshot_path(char *out, size_t size);
+const char *present_pad_id(int p);
+int present_menu_combo(void);
+int present_run_ahead(void);
+bool present_rewind_enabled(void);
 int present_state_slot(void);
 void present_state_slot_step(int d);
 void present_state_done(int action, bool ok, const char *msg);
@@ -206,7 +213,8 @@ void play_time_tick()
     if (play_ms - play_saved_ms >= 60000) play_time_save();
 }
 
-int menu_action = 0;              /* 1 quit, 2 restart, 3 save state, 4 load state (slot: state_slot), 5 quit all */
+int menu_action = 0;              /* 1 quit, 2 restart, 3 save state, 4 load state (slot: state_slot), 5 quit all,
+                                     6 screenshot */
 int state_slot = 1;               /* 1..STATE_SLOTS; also used by F5/F8 */
 std::vector<std::string> slot_desc;   /* "2026-11-30 11:42" or "EMPTY", refreshed when the pages open */
 bool menu_dirty = false;          /* settings changed while the menu was open */
@@ -320,6 +328,10 @@ void save_all()
     disk.shader_on = cfg.shader_on; disk.shader = cfg.shader; disk.shader_params = cfg.shader_params;
     disk.shader_dir = cfg.shader_dir;
     disk.input = cfg.input;
+    for (int p = 0; p < NGI_PLAYERS; p++) { disk.pad_id[p] = cfg.pad_id[p]; disk.pad_label[p] = cfg.pad_label[p]; }
+    disk.menu_combo = cfg.menu_combo;
+    disk.run_ahead = cfg.run_ahead;
+    disk.rewind = cfg.rewind;
     disk.text_size = cfg.text_size;
     disk.frame_rate = cfg.frame_rate;
     ngl::save_settings(disk);
@@ -1078,6 +1090,12 @@ void main_page()
         rows.push_back(neoui::page_row("DISPLAY", []() { display_page(); }, "shader, picture, frame rate, text size"));
         rows.push_back(neoui::number("VOLUME", []() { return std::to_string(cfg.volume) + "%"; },
                                      [](int d) { cfg.volume = std::clamp(cfg.volume + d * 5, 0, 100); menu_dirty = true; }));
+        rows.push_back(neoui::choice("RUN-AHEAD", { "OFF", "1 FRAME", "2 FRAMES" }, []() { return cfg.run_ahead; },
+                                     [](int v) { cfg.run_ahead = v; menu_dirty = true; },
+                                     "the game reacts 1 or 2 frames earlier than on the hardware (more CPU)"));
+        rows.push_back(neoui::choice("REWIND", { "OFF", "ON" }, []() { return cfg.rewind ? 1 : 0; },
+                                     [](int v) { cfg.rewind = v != 0; if (!v) rewind_reset(); menu_dirty = true; },
+                                     "hold R or the right stick button (R3) to go back in time"));
         rows.push_back(neoui::page_row("CONTROLS", []() {
             menu.push("CONTROLS", []() {
                 return std::vector<Row>{
@@ -1087,12 +1105,13 @@ void main_page()
                         }, game_pad_name);
                     }, "keyboard and gamepad bindings for this game"),
                     neoui::page_row("GLOBAL", []() {
-                        controls::open(menu, cfg.input, []() { menu_dirty = true; }, game_pad_name);
+                        controls::open_global(menu, cfg, []() { menu_dirty = true; }, game_pad_name);
                     }, "default bindings for games that use the global layout")
                 };
             });
         }, "keyboard and gamepad bindings"));
         rows.push_back(neoui::page_row("GAME SETTINGS", []() { game_page(); }, "region, CPU speed and soft DIPs"));
+        rows.push_back(neoui::action("SCREENSHOT", []() { menu_action = 6; }, "the game picture as PNG (F12)"));
         rows.push_back(neoui::action("RESTART GAME", []() { menu_action = 2; }));
         rows.push_back(neoui::action("QUIT TO LIBRARY", []() { menu_action = 1; }));
         rows.push_back(neoui::action("QUIT LAUNCHER", []() { menu_action = 5; }, "close the game and the library"));
@@ -1140,6 +1159,21 @@ void draw_toast()
     neoui::text(dl, vp->Pos.x + 10 * k, vp->Pos.y + 10 * k, sz, neoui::COL_WHITE, t, k);
 }
 
+/* a line that stays (online play: connection, ping, rollbacks), bottom left */
+std::string status_line;
+
+void draw_status()
+{
+    if (status_line.empty()) return;
+    ImGuiViewport *vp = ImGui::GetMainViewport();
+    ImDrawList *dl = ImGui::GetForegroundDrawList();
+    float k = std::max(1.0f, std::floor(vp->Size.y / 360.0f)), sz = 8 * k;
+    std::string t = upper(status_line);
+    float w = t.size() * sz + 8 * k, y = vp->Pos.y + vp->Size.y - sz - 14 * k;
+    dl->AddRectFilled(ImVec2(vp->Pos.x + 6 * k, y), ImVec2(vp->Pos.x + 6 * k + w, y + sz + 8 * k), IM_COL32(0, 0, 0, 160));
+    neoui::text(dl, vp->Pos.x + 10 * k, y + 4 * k, sz, neoui::COL_WHITE, t, k);
+}
+
 /* test: NGL_PRESENT_SHOT=file.bmp@frame saves the window content */
 void test_shot()
 {
@@ -1185,7 +1219,8 @@ int present_open(const char *game_path, int scale, bool fullscreen)
     game_name = set ? set : ngl::game_settings_name(game_path);
     game_title = game_name;
     size_t gl = game_path_s.size();
-    if (set || (gl > 4 && strcasecmp(game_path_s.c_str() + gl - 4, ".zip") == 0)) {
+    if (set || (gl > 4 && strcasecmp(game_path_s.c_str() + gl - 4, ".zip") == 0) ||
+        (gl > 3 && strcasecmp(game_path_s.c_str() + gl - 3, ".7z") == 0)) {
         if (const char *t = cart_title(game_name.c_str(), nullptr, nullptr)) game_title = t;
     }
     cfg = ngl::load_settings();
@@ -1293,7 +1328,27 @@ void present_state_done(int action, bool ok, const char *msg)
     }
 }
 
-void present_notify(const char *msg) { say(msg); }
+void present_notify(const char *msg) { say(msg); if (menu_open) menu.say(msg); }
+void present_set_status(const char *s) { status_line = s ? s : ""; }
+const char *present_pad_id(int p) { return p >= 0 && p < NGI_PLAYERS ? cfg.pad_id[p].c_str() : ""; }
+int present_menu_combo(void) { return cfg.menu_combo; }
+/* a new file name for a screenshot: <data>/screenshots/<game>-<date>-<time>.png (the folder is made) */
+bool present_screenshot_path(char *out, size_t size)
+{
+    std::string dir = ngl::data_dir() + "/screenshots";
+    ngl::make_dirs(dir);
+    time_t now = time(nullptr);
+    char stamp[32];
+    strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", localtime(&now));
+    std::string base = dir + "/" + game_name + "-" + stamp;
+    std::string p = base + ".png";
+    for (int n = 2; ngl::file_exists(p) && n < 100; n++) p = base + "-" + std::to_string(n) + ".png";
+    if (p.size() + 1 > size) return false;
+    memcpy(out, p.c_str(), p.size() + 1);
+    return true;
+}
+int present_run_ahead(void) { return cfg.run_ahead; }
+bool present_rewind_enabled(void) { return cfg.rewind; }
 
 void present_auto_load_state(void)
 {
@@ -1365,7 +1420,7 @@ int present_frame(const uint32_t *fb, int w, int h)
     }
     if (menu_open) menu.poll(pads);
     load_pending_preset();
-    if (menu_open) draw_menu(); else draw_toast();
+    if (menu_open) draw_menu(); else { draw_status(); draw_toast(); }
     ImGui::Render();
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
     test_shot();

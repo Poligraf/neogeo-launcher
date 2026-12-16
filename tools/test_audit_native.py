@@ -39,17 +39,18 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(report['blockers'], ['callback_bridge', 'ram_dispatch'])
 
     def test_dispatch_without_interpreter(self):
-        for counter in ('ram_cycles', 'ram_instructions', 'fallback_steps', 'fallback_cycles',
+        for counter in ('fallback_steps', 'fallback_cycles',
                         'z80_attempts', 'z80_calls', 'z80_phases', 'z80_reference_ticks'):
             with self.subTest(counter=counter):
                 self.assertEqual(classify({}, {counter: 1})['blockers'], [counter])
-        self.assertEqual(classify({}, {'ram_cycles': 0})['blockers'], [])
+        self.assertEqual(classify({}, {'fallback_cycles': 0})['blockers'], [])
 
     def test_trace_consistency(self):
-        log = """RAM stub: frame=1 pc=100200 op=4e71 target=00100202 origin=000400 cycles=4
-RAM stub: frame=2 pc=100200 op=4e71 target=00100202 origin=000400 cycles=4
-68000 cycles: AOT 50, RAM stubs 8, fallback 0; fallback steps 0
-2 simple RAM instructions executed directly
+        log = """Callback pc=100200 target=00000400 writers=000010,000012,000014 cycles=20
+Callback pc=100206 target=00100208 writers=000016,000016,000016 cycles=4
+recomp: 68000 cycles: AOT 50, static callbacks 24, fallback 0; fallback steps 0
+Callback targets: 1 literal, 0 table, 1 linked, 0 deferred, 1 mapping checks
+Static callbacks: 1 calls, 1 skips, 0 tails, 24 cycles
 Z80 dispatch: 3 instruction attempts, 2 instruction calls, 6 phase calls
 6 AOT ticks, 0 reference ticks
 Z80 native: 2 instructions (0 chained), 8 ticks
@@ -57,10 +58,12 @@ headless: 2 Frames, PC=000000
 """
         counts, sites = replay_stats(log)
         self.assertEqual(counts['aot_cycles'], 50)
-        self.assertEqual(len(sites), 1)
-        self.assertEqual((sites[0]['calls'], sites[0]['cycles']), (2, 8))
-        for bad in (log.split('\n', 1)[1], log.replace('8, fallback', '9, fallback'),
-                    log.replace('6 phase', '0 phase'), log.replace('Z80 dispatch:', '')):
+        self.assertEqual(counts['callback_cycles'], 24)
+        self.assertEqual(len(sites), 2)
+        self.assertEqual(sorted(s['cycles'] for s in sites), [4, 20])
+        for bad in (log.split('\n', 1)[1], log.replace('24, fallback', '25, fallback'),
+                    log.replace('1 linked', '0 linked'), log.replace('6 phase', '0 phase'),
+                    log.replace('Z80 dispatch:', '')):
             with self.assertRaises(ValueError):
                 replay_stats(bad)
 

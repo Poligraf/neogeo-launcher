@@ -428,7 +428,21 @@ static void exe_paths(void)
 }
 const char *plat_exe_path(void) { exe_paths(); return s_exe; }
 const char *plat_exe_dir(void) { exe_paths(); return s_dir; }
-void plat_init(void) { exe_paths(); }
+/* Portable AppImage (a folder <AppImage>.home next to it): the AppImage runtime moves only HOME and
+   XDG_CONFIG_HOME there. An XDG_DATA_HOME or XDG_CACHE_HOME set in the user's environment would keep save
+   states, memory cards and translated games outside it (issue #15), so these follow the portable home. */
+static void portable_appimage_dirs(void)
+{
+    const char *img = getenv("APPIMAGE"), *home = getenv("HOME");
+    if (!img || !home) return;
+    char want[4096];
+    snprintf(want, sizeof want, "%s.home", img);
+    if (strcmp(home, want) != 0) return;
+    char p[4200];
+    snprintf(p, sizeof p, "%s/.local/share", home); setenv("XDG_DATA_HOME", p, 1);
+    snprintf(p, sizeof p, "%s/.cache", home);       setenv("XDG_CACHE_HOME", p, 1);
+}
+void plat_init(void) { exe_paths(); portable_appimage_dirs(); }
 
 int plat_mkdir(const char *path) { return mkdir(path, 0755); }
 int plat_rename(const char *from, const char *to) { return rename(from, to); }

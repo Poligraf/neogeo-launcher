@@ -166,19 +166,14 @@ class StaticTables(unittest.TestCase):
             return {int(a, 16) for a in re.findall(r'\{0x([0-9A-F]{6})u,', table)}, source
 
     def test_callback_layout(self):
-        # Synthetic A2-relative object at a negative displacement. The same test
-        # also checks that the default translator never emits the pilot ABI.
+        # Synthetic A2-relative object at a negative displacement.
         code = ('357c 4eb9 ffc0 257c 00000400 ffc2 '
                 '357c 4e71 ffc6 357c 4e71 ffc8 357c 4e71 ffca '
                 '357c 4eb9 ffc6 257c 00000500 ffc8 '
                 '357c 4ef9 ffcc 257c 00000600 ffce 4e75')
         _, source = self.translate({0: code}, ram=True)
-        cache = BIN / 'CMakeCache.txt'
-        if cache.exists() and 'NGL_STATIC_CALLBACKS:BOOL=ON' in cache.read_text():
-            for kind in ('pointer', 'skip', 'branch'):
-                self.assertEqual(source.count('ngl_bind_' + kind + '('), 3)
-        else:
-            self.assertNotIn('ngl_bind_', source)
+        for kind in ('pointer', 'skip', 'branch'):
+            self.assertEqual(source.count('ngl_bind_' + kind + '('), 3)
         for broken in (code.replace('4ef9', '4e75'), code.replace('357c 4ef9', '377c 4ef9'),
                        code.replace('ffca', 'ffb0')):
             with self.subTest(broken=broken):
@@ -198,15 +193,11 @@ class StaticTables(unittest.TestCase):
             self.translate({0: head + body, 0xfc: '00000200 00000201 00000200'}, ram=True)
             return self.generated_table.partition('callback_edges[]')[2].partition('};')[0]
         result = edges(tail)
-        cache = BIN / 'CMakeCache.txt'
-        if cache.exists() and 'NGL_STATIC_CALLBACKS:BOOL=ON' in cache.read_text():
-            self.assertIn('2, 0xFFFFFFFFu, 0x000200u', result)
-            self.assertIn('14, 0x000002FCu, 0x000200u', result)
-            self.assertIn('14, 0x00000304u, 0x000200u', result)
-            self.assertNotIn('14, 0x00000300u', result)
-            self.assertNotIn('14, ', edges(tail.replace('d2c0', 'd0c0')))
-        else:
-            self.assertFalse(result)
+        self.assertIn('2, 0xFFFFFFFFu, 0x000200u', result)
+        self.assertIn('14, 0x000002FCu, 0x000200u', result)
+        self.assertIn('14, 0x00000304u, 0x000200u', result)
+        self.assertNotIn('14, 0x00000300u', result)
+        self.assertNotIn('14, ', edges(tail.replace('d2c0', 'd0c0')))
 
     def test_stored_offset_table(self):
         # T at $240, separate base $248. An unused slot precedes the RTS.

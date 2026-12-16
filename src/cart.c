@@ -16,6 +16,7 @@
 #include "ngcd.h"
 #include "platform.h"
 #include "miniz.h"
+#include "archive.h"
 #include "recomp_rt.h"
 #include <stdlib.h>
 #include <string.h>
@@ -233,19 +234,18 @@ bool cart_probe(const char *zip_path, bool *kizuna)
         if (f) fclose(f);
         return ok;
     }
-    mz_zip_archive z;
-    memset(&z, 0, sizeof z);
-    if (!mz_zip_reader_init_file(&z, zip_path, 0)) return false;
+    ngl_archive *z = arc_open(zip_path);
+    if (!z) return false;
     bool have_p = false, have_c = false;
-    for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z); i++) {
-        mz_zip_archive_file_stat st;
-        if (!mz_zip_reader_file_stat(&z, i, &st) || st.m_is_directory) continue;
-        *kizuna |= kizuna_zip_program(st.m_uncomp_size, st.m_crc32);
-        int num, k = classify(st.m_filename, &num);
+    for (unsigned i = 0; i < arc_count(z); i++) {
+        arc_entry st;
+        if (!arc_stat(z, i, &st) || st.dir) continue;
+        *kizuna |= kizuna_zip_program((size_t)st.size, st.crc);
+        int num, k = classify(st.name, &num);
         if (k == K_P && num >= 1) have_p = true;
         if (k == K_C) have_c = true;
     }
-    mz_zip_reader_end(&z);
+    arc_close(z);
     char stem[64];
     const char *set = cart_stem(zip_path, stem);
     if (*kizuna) return true;
@@ -267,35 +267,34 @@ static bool cart_finish(const char *how);
 bool cart_load(const char *zip_path, int four_player)
 {
     if (is_neo(zip_path)) return neo_load(zip_path, four_player);
-    mz_zip_archive z;
-    memset(&z, 0, sizeof z);
-    if (!mz_zip_reader_init_file(&z, zip_path, 0)) { port_log("cart: %s is not a readable ZIP\n", zip_path); return false; }
+    ngl_archive *z = arc_open(zip_path);
+    if (!z) { port_log("cart: %s is not a readable ZIP or 7z archive\n", zip_path); return false; }
     Part pt[128]; int np = 0;
     char stem[64];
     const char *set = cart_stem(zip_path, stem);
     /* FBNeo-style archives carry clone files in a folder named after the clone (jockeygp.zip:
        jockeygpa/008-epr_a.p1, issue #50): with files at the top level, a folder of another set is skipped */
     bool top = false;
-    for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z) && !top; i++) {
-        mz_zip_archive_file_stat st;
-        top = mz_zip_reader_file_stat(&z, i, &st) && !st.m_is_directory && !strchr(st.m_filename, '/');
+    for (unsigned i = 0; i < arc_count(z) && !top; i++) {
+        arc_entry st;
+        top = arc_stat(z, i, &st) && !st.dir && !strchr(st.name, '/');
     }
-    for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&z) && np < 128; i++) {
-        mz_zip_archive_file_stat st;
-        if (!mz_zip_reader_file_stat(&z, i, &st) || st.m_is_directory) continue;
-        const char *slash = strchr(st.m_filename, '/');
-        if (top && slash && ((size_t)(slash - st.m_filename) != strlen(set) ||
-                             strncasecmp(st.m_filename, set, strlen(set)))) continue;
-        int num, k = classify(st.m_filename, &num);
-        if (st.m_uncomp_size > 0x200000 * 8 + 1 && k == K_NONE) continue;
+    for (unsigned i = 0; i < arc_count(z) && np < 128; i++) {
+        arc_entry st;
+        if (!arc_stat(z, i, &st) || st.dir) continue;
+        const char *slash = strchr(st.name, '/');
+        if (top && slash && ((size_t)(slash - st.name) != strlen(set) ||
+                             strncasecmp(st.name, set, strlen(set)))) continue;
+        int num, k = classify(st.name, &num);
+        if (st.size > 0x200000 * 8 + 1 && k == K_NONE) continue;
         Part *p = &pt[np];
-        snprintf(p->name, sizeof p->name, "%s", st.m_filename);
-        p->kind = k; p->num = num; p->crc = st.m_crc32;
-        p->data = mz_zip_reader_extract_to_heap(&z, i, &p->size, 0);
-        if (!p->data) { port_log("cart: cannot unpack %s\n", st.m_filename); continue; }
+        snprintf(p->name, sizeof p->name, "%s", st.name);
+        p->kind = k; p->num = num; p->crc = st.crc;
+        p->data = arc_extract(z, i, &p->size);
+        if (!p->data) { port_log("cart: cannot unpack %s\n", p->name); continue; }
         np++;
     }
-    mz_zip_reader_end(&z);
+    arc_close(z);
     qsort(pt, (size_t)np, sizeof *pt, cmp_part);
 
     for (int i = 0; i < np; i++) {

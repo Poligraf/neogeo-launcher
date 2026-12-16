@@ -789,6 +789,15 @@ void m68k_set_instr_hook_callback(void  (*callback)(unsigned int pc))
 }
 
 int ngl_mus_in_insn;	/* NGL: set while an instruction handler runs */
+/* NGL: interrupt sampling as in fx68k (src/m68k_ipl_lead.inc, src/irq_sample.h). After each instruction its
+   lead (IPL must be valid this many cycles before its end) goes to ngl_irq_hook, which returns the level the
+   68000 has seen; -1 reports the end of STOP. In STOP ngl_irq_stop_hook gives the cycles until the exception. */
+int (*ngl_irq_hook)(int lead);
+int (*ngl_irq_stop_hook)(int num, int *lvl);
+int ngl_mus_last_lead = 255, ngl_divs_late;
+static const unsigned char ngl_ipl_lead[0x10000] = {
+#include "m68k_ipl_lead.inc"
+};
 
 /* ---- NGL: bus wait states (see m68kcpu.h). Instruction stream fetches per instruction, as the 68000 does them
    (checked against fx68k with wait states): a sequential instruction fetches as many words as it is long; a
@@ -1070,8 +1079,18 @@ int m68k_execute(int num_cycles)
 	SET_CYCLES(num_cycles);
 	m68ki_initial_cycles = num_cycles;
 
-	/* See if interrupts came in (NGL: not while an SR write delays them, unless stopped) */
-	if (!ngl_irq_delay || CPU_STOPPED) { ngl_irq_delay = 0; m68ki_check_interrupts(); }
+	/* NGL: the level seen at this boundary (interrupt sampling) */
+	if (ngl_irq_hook) {
+		if (CPU_STOPPED && ngl_irq_stop_hook) {
+			int lvl = 0, k = ngl_irq_stop_hook(num_cycles, &lvl);
+			if (k >= 0) USE_CYCLES(k);
+			m68k_set_irq(k >= 0 ? lvl : 0);
+		} else if (!CPU_STOPPED)
+			m68k_set_irq(ngl_irq_hook(ngl_mus_last_lead));
+	}
+
+	/* See if interrupts came in */
+	m68ki_check_interrupts();
 
 	/* Make sure we're not stopped */
 	if(!CPU_STOPPED)
@@ -1103,6 +1122,7 @@ int m68k_execute(int num_cycles)
 			}
 
 			/* Read an instruction and call its handler */
+			int ngl_c0 = GET_CYCLES();
 			REG_IR = m68ki_read_imm_16();
 			ngl_mus_in_insn = 1;	/* NGL: an interrupt taken now (SR change) follows this instruction */
 			ngl_imm_words = 0; ngl_exc = 0; ngl_wdone = 0; ngl_last_wa = ngl_last_ra = 0;
@@ -1110,8 +1130,20 @@ int m68k_execute(int num_cycles)
 			ngl_mus_in_insn = 0;
 			if (ngl_wait_any && !ngl_wdone) ngl_insn_waits();
 			USE_CYCLES(CYC_INSTRUCTION[REG_IR]);
-			if (ngl_irq_delay) {	/* NGL: 2 = this instruction wrote SR, 1 = the one after it has run */
-				if (--ngl_irq_delay == 0) m68ki_check_interrupts();
+			if (ngl_irq_hook) {
+				int lead;
+				if (CPU_STOPPED) lead = -1;
+				else if (((REG_PC - REG_PPC) & 0xFFFFFF) != 2u + 2u * (unsigned)ngl_imm_words)
+					lead = 6 + NGL_WZ(REG_PC);			/* control flow: refill at the target */
+				else if ((REG_IR & 0xF1C0) == 0x81C0)
+					lead = 6 + 2 * ngl_divs_late + NGL_WZ(REG_PPC);	/* DIVS */
+				else {
+					int v = ngl_ipl_lead[REG_IR];
+					lead = v < 0x80 ? v + NGL_WZ(REG_PPC) : ngl_c0 - GET_CYCLES() - ((v & 0x7F) - 32);
+				}
+				ngl_mus_last_lead = lead;
+				if (lead < 0) { ngl_irq_hook(-1); break; }	/* STOP: the slice ends at its end */
+				else if (GET_CYCLES() > 0) { m68k_set_irq(ngl_irq_hook(lead)); m68ki_check_interrupts(); }
 			}
 
 			/* Trace m68k_exception, if necessary */
@@ -1128,8 +1160,6 @@ int m68k_execute(int num_cycles)
 	return m68ki_initial_cycles - GET_CYCLES();
 }
 
-
-int ngl_irq_delay;	/* NGL: see m68ki_set_sr */
 
 int m68k_cycles_run(void)
 {

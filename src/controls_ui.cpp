@@ -15,6 +15,7 @@ static const char *const INPUT_NAMES[NGI_COUNT] = { "UP", "DOWN", "LEFT", "RIGHT
 
 struct Ctx {
     NglInputMap *map;
+    ngl::Settings *settings = nullptr;   /* the global page: gamepad choice and menu combination */
     std::function<void()> changed;
     std::function<std::string(int)> pad_name;
     int cap_player = -1, cap_pad = 0, cap_input = -1;   /* the row waiting for input */
@@ -176,9 +177,42 @@ static void player_page(neoui::Menu &menu, std::shared_ptr<Ctx> c, int p)
         }
         rows.push_back(neoui::header("GAMEPAD"));
         std::string name = c->pad_name(p);
-        Row ctl = neoui::info("CONTROLLER", name.empty() ? "NOT CONNECTED" : neoui::upper(name));
-        if (name.empty()) ctl.value_col = neoui::COL_GREY;
-        rows.push_back(ctl);
+        if (c->settings) {   /* A: the next pad whose button is pressed becomes this player's; Y: any pad */
+            Row ctl = neoui::action("CONTROLLER", [m, c, p]() {
+                c->cap_player = p; c->cap_pad = 2; c->cap_input = -1;
+                m->capture([m, c, p](const SDL_Event *e) {
+                    if (e->type == SDL_KEYDOWN) return e->key.keysym.scancode == SDL_SCANCODE_ESCAPE;
+                    if (e->type != SDL_CONTROLLERBUTTONDOWN) return false;
+                    SDL_GameController *gc = SDL_GameControllerFromInstanceID(e->cbutton.which);
+                    if (!gc) return false;
+                    char g[40];
+                    SDL_JoystickGetGUIDString(SDL_JoystickGetGUID(SDL_GameControllerGetJoystick(gc)), g, sizeof g);
+                    const char *n = SDL_GameControllerName(gc);
+                    for (int q = 0; q < NGI_PLAYERS; q++)   /* a pad kind belongs to one player */
+                        if (q != p && c->settings->pad_id[q] == g) { c->settings->pad_id[q].clear(); c->settings->pad_label[q].clear(); }
+                    c->settings->pad_id[p] = g;
+                    c->settings->pad_label[p] = n ? n : "GAMEPAD";
+                    c->changed();
+                    m->say("PLAYER " + std::to_string(p + 1) + ": " + neoui::upper(c->settings->pad_label[p]));
+                    return true;
+                }, 10000);
+            }, "A: press a button on the gamepad for this player. Y: any gamepad (connection order)");
+            ctl.value = [m, c, p]() -> std::string {
+                if (m->capturing() && c->cap_player == p && c->cap_pad == 2)
+                    return "PRESS A BUTTON " + std::to_string(m->capture_seconds_left());
+                std::string n = c->pad_name(p);
+                if (!c->settings->pad_id[p].empty()) {
+                    std::string chosen = neoui::upper(c->settings->pad_label[p]);
+                    return n.empty() || neoui::upper(n) != chosen ? chosen + " (NOT CONNECTED)" : chosen;
+                }
+                return n.empty() ? std::string("ANY (NONE CONNECTED)") : "ANY: " + neoui::upper(n);
+            };
+            rows.push_back(ctl);
+        } else {
+            Row ctl = neoui::info("CONTROLLER", name.empty() ? "NOT CONNECTED" : neoui::upper(name));
+            if (name.empty()) ctl.value_col = neoui::COL_GREY;
+            rows.push_back(ctl);
+        }
         for (int i = 0; i < NGI_COUNT; i++) {
             Row r = neoui::action(INPUT_NAMES[i], [m, c, p, i]() { start_capture(*m, c, p, true, i); },
                                   "A: new button or trigger");
@@ -205,6 +239,10 @@ static void player_page(neoui::Menu &menu, std::shared_ptr<Ctx> c, int p)
         return rows;
     }, [m, c, p](int key, int sel) {
         if (key != neoui::K_Y) return false;
+        if (sel == ROW_PADS - 1 && c->settings) {   /* the CONTROLLER row: any gamepad again */
+            c->settings->pad_id[p].clear(); c->settings->pad_label[p].clear(); c->changed();
+            return true;
+        }
         if (sel >= ROW_KEYS && sel < ROW_KEYS + NGI_COUNT) set_key(*m, *c, p, sel - ROW_KEYS, 0);
         else if (sel >= ROW_PADS && sel < ROW_PADS + NGI_COUNT) set_pad(*m, *c, p, sel - ROW_PADS, NGI_PAD_NONE);
         return true;
@@ -213,10 +251,12 @@ static void player_page(neoui::Menu &menu, std::shared_ptr<Ctx> c, int p)
 
 static void open_controls(neoui::Menu &menu, NglInputMap &map, std::function<void()> changed,
                           std::function<std::string(int)> pad_name,
-                          std::function<bool()> has_game_layout, std::function<void()> use_global)
+                          std::function<bool()> has_game_layout, std::function<void()> use_global,
+                          ngl::Settings *settings = nullptr)
 {
     auto c = std::make_shared<Ctx>();
     c->map = &map;
+    c->settings = settings;
     c->changed = std::move(changed);
     c->pad_name = std::move(pad_name);
     neoui::Menu *m = &menu;
@@ -232,6 +272,11 @@ static void open_controls(neoui::Menu &menu, NglInputMap &map, std::function<voi
                                                return n.empty() ? std::string("KEYBOARD") : neoui::upper(n);
                                            }));
         }
+        if (c->settings)
+            rows.push_back(neoui::choice("MENU BUTTON", { "SELECT+START OR HOME", "SELECT+START", "HOME", "L3+R3" },
+                                         [c]() { return c->settings->menu_combo; },
+                                         [c](int v) { c->settings->menu_combo = v; c->changed(); },
+                                         "gamepad buttons that open the in-game menu (Esc and F1 always do)"));
         rows.push_back(neoui::action("RESET ALL TO DEFAULTS", [c]() { ngl_input_defaults(c->map); c->changed(); }));
         if (use_global)
             rows.push_back(neoui::action("USE GLOBAL CONTROLS", use_global,
@@ -244,6 +289,12 @@ void open(neoui::Menu &menu, NglInputMap &map, std::function<void()> changed,
           std::function<std::string(int)> pad_name)
 {
     open_controls(menu, map, std::move(changed), std::move(pad_name), {}, {});
+}
+
+void open_global(neoui::Menu &menu, ngl::Settings &settings, std::function<void()> changed,
+                 std::function<std::string(int)> pad_name)
+{
+    open_controls(menu, settings.input, std::move(changed), std::move(pad_name), {}, {}, &settings);
 }
 
 void open_game(neoui::Menu &menu, const NglInputMap &global, std::optional<NglInputMap> &game,

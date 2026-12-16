@@ -2184,8 +2184,17 @@ void ym2610::clock_fm_and_adpcm()
 	// update the FM content; OPNB is 13-bit with no intermediate clipping
 	m_fm.output(m_last_fm.clear(), 1, 32767, m_fm_mask);
 
-	// mix in the ADPCM and clamp
-	m_adpcm_a.output(m_last_fm, 0x3f);
+	// mix in the ADPCM and clamp; NGL: ADPCM-A amplified by 7.25 like the jt10 of the MiSTer NeoGeo core
+	// (jt10_acc.v, "to match AES channel balance"), the sum of the channels saturated to 16 bits first
+	// (jt10_adpcm_acc.v)
+	decltype(m_last_fm) a;
+	a.clear();
+	m_adpcm_a.output(a, 0x3f);
+	for (int i = 0; i < 2; i++)
+	{
+		int32_t v = clamp(a.data[i], -32768, 32767);
+		m_last_fm.data[i] += 7 * v + (v >> 2);
+	}
 	m_adpcm_b.output(m_last_fm, 1);
 	m_last_fm.clamp16();
 }

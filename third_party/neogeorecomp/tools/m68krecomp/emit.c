@@ -105,6 +105,23 @@ static void ea_write(FILE *o, const ea_t *e, int size, const char *val, const ch
 
 int rc_exact = 0;   /* NGL: exact time slices (--exact) */
 
+/* NGL: interrupt sampling as in fx68k (src/m68k_ipl_lead.inc, tools/fx68k_sim): every exit after an
+ * instruction stores its lead in CPU.lead, so that the dispatcher takes a pending interrupt at the same
+ * instruction boundary as the 68000. The dispatcher sets 255 before each call: exits of control flow leave it
+ * (lead 6 plus the wait of the refill at the target, recomp_rt.c). The lead counts the wait of the last
+ * prefetch; for the forms measured from the start (MULU, shifts by register, ...) the waits before the
+ * sampling point are counted to the lead as well (small deviation, docs/deviations.md). */
+static const uint8_t ipl_lead[65536] = {
+#include "m68k_ipl_lead.inc"
+};
+int rc_lead_from_start(const insn_t *in) { return ipl_lead[in->opcode] >= 0x80; }
+void rc_lead_stmt(FILE *o, const insn_t *in) {
+    uint8_t v = ipl_lead[in->opcode];
+    if (in->op == OP_DIVS) return;    /* set by the instruction itself (rc_emit_insn) */
+    if (v < 0x80) fprintf(o, "CPU.lead = (uint8_t)(%d + NGL_WZD(0x%06Xu)); ", v, in->addr & 0xFFFFFF);
+    else fprintf(o, "CPU.lead = (uint8_t)(ng_cycles - t0 - %d); ", (v & 0x7F) - 32);
+}
+
 /* NGL: ng_pc_hi = upper PC byte (32 bits wide like Musashi; the bus uses 24). Static targets inherit it,
  * return addresses and exception frames contain it (Gowcaizer jumps through pointers with flag bit $80 and
  * later reads the stacked address back). */
@@ -194,7 +211,6 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
             fprintf(o, "ng_w16(ad + 2, (uint16_t)v); ng_w16(ad, (uint16_t)(v >> 16)); ");
         } else {
             ea_write(o, &in->dst, sz, "v", "ad");
-#ifdef NGL_STATIC_CALLBACKS
             int offset = rc_callback_offset(in);
             if (offset >= 0) {
                 const char *field = sz == 4 ? "pointer" : in->src.value == 0x4E71 ? "skip" : "branch";
@@ -203,7 +219,6 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
                             in->src.mode == EA_IND ? "as & 0xFFFFFFu" : "0xFFFFFFFFu");
                 else fprintf(o, "ngl_bind_%s(ad, %d, v, 0x%06Xu); ", field, offset, in->addr);
             }
-#endif
         }
         break;
     case OP_MOVEA:
@@ -266,7 +281,7 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
     case OP_MOVE_TO_SR:
         ea_read(o, &in->src, 2, "v", "as");
         fprintf(o, "ng_set_sr(v); NGL_FW(%d, 0x%06Xu); ", fw + 1, in->addr); fw = 0;
-        exit_to(o, next);          /* the mask may have dropped: let the dispatcher look */
+        rc_lead_stmt(o, in); exit_to(o, next);          /* the mask may have dropped: let the dispatcher look */
         break;
     case OP_ORI_CCR: fprintf(o, "ng_set_ccr(ng_get_ccr() | 0x%02Xu); ", in->src.value & 0x1F); fw++; break;
     case OP_ANDI_CCR: fprintf(o, "ng_set_ccr(ng_get_ccr() & 0x%02Xu); ", in->src.value & 0xFF); fw++; break;
@@ -275,7 +290,7 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
         fprintf(o, "ng_set_sr((uint16_t)(ng_get_sr() %s 0x%04Xu)); NGL_FW(%d, 0x%06Xu); ",
                 in->op == OP_ORI_SR ? "|" : in->op == OP_ANDI_SR ? "&" : "^", in->src.value, fw + 1, in->addr);
         fw = 0;
-        exit_to(o, next);
+        rc_lead_stmt(o, in); exit_to(o, next);
         break;
 
     case OP_ADD: case OP_SUB: case OP_AND: case OP_OR:
@@ -362,6 +377,9 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
         fprintf(o, "uint32_t dd = CPU.d[%d]; if (!ng_%s(s, &CPU.d[%d])) { ", in->dst.reg, du ? "divu" : "divs", in->dst.reg);
         emit_exception(o, 5, next, base); fprintf(o, "} ");
         fprintf(o, "ng_cycles += ng_%s_cycles(dd, s) - %d; ", du ? "divu" : "divs", base);
+        /* NGL: interrupt sampling (fx68k): DIVS negates a negative quotient of a positive dividend after it,
+           the sampling point lies 2 cycles earlier */
+        if (!du) fprintf(o, "CPU.lead = (uint8_t)(6 + 2 * ng_divs_late(dd, s) + NGL_WZD(0x%06Xu)); ", in->addr & 0xFFFFFF);
         break;
     }
     case OP_CHK:

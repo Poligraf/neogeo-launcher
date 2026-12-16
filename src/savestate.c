@@ -10,6 +10,7 @@
 #include <neogeorecomp/cpu.h>
 
 #include <errno.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,7 +26,8 @@ void ngl_mus_reset_bridge(void);
 struct ngstate {
     uint8_t *buf;
     size_t pos, cap;
-    bool saving, err, has_interpreter_context, unsupported_mode;
+    bool saving, err, has_interpreter_context, unsupported_mode, callbacks_missing;
+    bool fast;                   /* rollback: in memory, only what can change during play (state_keep) */
     uint8_t native;              /* the state was saved with translated code active */
 };
 
@@ -63,8 +65,16 @@ static char s_error[160];
 static char s_path[1024];
 
 bool st_saving(const ngstate_t *s) { return s->saving; }
+bool st_fast(const ngstate_t *s) { return s->fast; }
 void st_fail(ngstate_t *s) { s->err = true; }
+void st_fail_callbacks(ngstate_t *s) { s->err = s->callbacks_missing = true; }
 
+uint32_t st_peek_tag(const ngstate_t *s)
+{
+    uint32_t tag = 0;
+    if (!s->saving && !s->err && s->cap - s->pos >= sizeof tag) memcpy(&tag, s->buf + s->pos, sizeof tag);
+    return tag;
+}
 bool st_more(const ngstate_t *s) { return s->saving || (!s->err && s->pos < s->cap); }
 
 void st_io(ngstate_t *s, void *p, size_t n)
@@ -144,13 +154,34 @@ static void machine_state(ngstate_t *s)
     /* NGCD: memory, video, interrupts, sound latches, CD-DA. ROM pointers and data (incl. a cartridge's S-ROM),
        the BIOS data, the memory card
        (kept on disk by the game itself) and the user's settings stay as they are in the running session. */
+    if (s->fast) {
+        /* rollback state: the same session, so the pointers and settings in NGCD are the session's own; leave
+           out what never changes during play: BIOS, zoom table, memory card (off in online play) and, on a
+           cartridge, the CD's sprite RAM, ADPCM RAM and the S-ROM copy */
+        static const struct { size_t off, len; bool cart_only; } skip[] = {
+            { offsetof(NGCD, spr), sizeof ng->spr, true },
+            { offsetof(NGCD, fix), sizeof ng->fix, true },
+            { offsetof(NGCD, pcm), sizeof ng->pcm, true },
+            { offsetof(NGCD, memcard), sizeof ng->memcard, false },
+            { offsetof(NGCD, bios), sizeof ng->bios, false },
+            { offsetof(NGCD, zoomy), sizeof ng->zoomy, false },
+        };
+        const bool cart = ng->sys == SYS_AES;
+        size_t at = 0;
+        for (size_t i = 0; i < sizeof skip / sizeof skip[0]; i++) {
+            if (skip[i].cart_only && !cart) continue;
+            st_io(s, (uint8_t *)ng + at, skip[i].off - at);
+            at = skip[i].off + skip[i].len;
+        }
+        st_io(s, (uint8_t *)ng + at, sizeof *ng - at);
+    }
     NGCD *keep = NULL;
-    if (!s->saving) {
+    if (!s->fast && !s->saving) {
         keep = malloc(sizeof *keep);
         if (!keep) { s->err = true; return; }
         memcpy(keep, ng, sizeof *keep);
     }
-    st_io(s, ng, sizeof *ng);
+    if (!s->fast) st_io(s, ng, sizeof *ng);
     if (keep) {
         if (!s->err) {
             ng->sys = keep->sys;
@@ -209,24 +240,24 @@ static void machine_state(ngstate_t *s)
     }
 #endif
     if (s->native > 1 || (!s->native && !s->has_interpreter_context)) { st_fail(s); return; }
-    st_io(s, s_framebuf, s_framebuf_bytes);
+    if (!s->fast) st_io(s, s_framebuf, s_framebuf_bytes);   /* rollback: the last frame run draws it again */
 
     main_state(s);
     cart_prot_state(s);
     hle_state(s);
     sound_state(s);
     recomp_state(s);
+    if (!st_saving(s)) { void ngl_irq_times_reset(void); ngl_irq_times_reset(); }
     hle_state_tail(s);   /* optional tail (0.15): BIOS eye-catcher */
     sound_state_tail(s); /* optional tail (0.16): Z80 NMI gate */
     if (ng->sys == SYS_CD) cd_dma_state_tail(s);
-#ifdef NGL_STATIC_CALLBACKS
     /* Leave the existing optional Z80 record untouched on legacy saves. */
     uint32_t next_tag = 0;
     if (!s->saving && !s->err && s->cap - s->pos >= sizeof next_tag)
         memcpy(&next_tag, s->buf + s->pos, sizeof next_tag);
     recomp_callback_state(s, next_tag == NGL_CALLBACK_TAG);
-#endif
     sound_z80_aot_state(s);
+    sound_resampler_state(s);   /* optional tagged record (0.20) */
 }
 
 static bool write_file(const char *path, const FileHeader *h, const void *data, size_t n)
@@ -265,6 +296,25 @@ bool state_save(const char *path)
     bool ok = write_file(path, &h, cbuf, clen);
     free(cbuf); free(s.buf);
     if (!ok) { set_error(strerror(errno)); return false; }
+    return true;
+}
+
+/* In memory, uncompressed (rollback): the same stream as a file, into a buffer that is reused */
+bool state_keep(uint8_t **buf, size_t *size, size_t *cap)
+{
+    ngstate_t s = { .buf = *buf, .cap = *cap, .saving = true, .fast = true };
+    machine_state(&s);
+    *buf = s.buf; *cap = s.cap; *size = s.pos;
+    if (s.err) { set_error("out of memory"); return false; }
+    return true;
+}
+
+bool state_put_back(const uint8_t *buf, size_t size)
+{
+    ngstate_t s = { .buf = (uint8_t *)buf, .cap = size, .saving = false, .fast = true };
+    machine_state(&s);
+    if (s.err || s.pos != s.cap) { set_error("state does not fit"); return false; }
+    adopt_run_mode(&s);
     return true;
 }
 
@@ -327,7 +377,8 @@ bool state_load(const char *path)
             return false;
         }
 #endif
-        set_error("state from another version");
+        set_error(s.callbacks_missing ? "state from an older version, this game cannot continue from it"
+                                      : "state from another version");
         return false;
     }
     free(backup.buf);

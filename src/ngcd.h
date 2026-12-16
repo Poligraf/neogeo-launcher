@@ -100,9 +100,12 @@ typedef struct {
     uint8_t  anim_counter, anim_timer;
     uint32_t timer_reload;      /* 0x3C0008/0A */
     int64_t  timer_count;
+#define NG_TIMER_LOADED() (ng->timer_carry = ng->timer_carry && ng->timer_reload == 0)   /* ~0 keeps the carry */
     uint16_t pal[2][0x1000];
     int      pal_bank;
     bool     shadow;
+    bool     timer_carry;       /* raster timer carry high since the previous pixel (repeat with reload 0): the
+                                   interrupt latch takes rising edges only, so no new interrupt (LSPC2 E43/B52) */
     int      vpos;              /* current raster line 0..263 */
     bool     spr_disable, fix_disable, video_enable;
 
@@ -160,6 +163,7 @@ int      ngl_irq_vector(int level);
 /* video.c */
 void video_init(const char *lo_rom_path);
 void video_line_begin(void);              /* start of a raster line (VRAM write log) */
+extern bool ngl_video_skip;          /* do not draw (frames run again in a rollback) */
 void video_line_end(int vpos, uint32_t *framebuf);   /* output vpos, render vpos+1, parse vpos+2 */
 void video_log_irq(int px);                /* diagnostics (NGL_LSPCLOG): timer interrupt raised */
 void video_pal_log(int bank, int idx);     /* before a palette write: time it within the line */
@@ -240,6 +244,8 @@ void ngl_seg_request_break(void);                  /* the next line event change
 int  sound_fetch(int16_t *out, int max_frames); /* 44.1 kHz Stereo */
 int  sound_output_rate(void);
 void sound_end_frame(void);
+void sound_set_output_ratio(double ratio);   /* live playback: output samples per frame x ratio */
+void sound_cdda_flush(void);           /* drop buffered CD-DA samples (track start, stop) */
 
 /* main.c */
 void port_log(const char *fmt, ...);

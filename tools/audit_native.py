@@ -69,9 +69,12 @@ def inspect_build(exe, work):
 def replay_stats(log):
     fields = {}
     patterns = [
-        (r'68000 cycles: AOT (\d+), RAM stubs (\d+), fallback (\d+); fallback steps (\d+)',
-         'aot_cycles ram_cycles fallback_cycles fallback_steps'),
-        (r'(\d+) simple RAM instructions executed directly', 'ram_instructions'),
+        (r'68000 cycles: AOT (\d+), static callbacks (\d+), fallback (\d+); fallback steps (\d+)',
+         'aot_cycles callback_cycles fallback_cycles fallback_steps'),
+        (r'Static callbacks: (\d+) calls, (\d+) skips, (\d+) tails, (\d+) cycles',
+         'callback_calls callback_skips callback_tails callback_trace_cycles'),
+        (r'Callback targets: (\d+) literal, (\d+) table, (\d+) linked, (\d+) deferred, (\d+) mapping checks',
+         'callback_literal callback_table callback_linked callback_deferred callback_checks'),
         (r'Z80 dispatch: (\d+) instruction attempts, (\d+) instruction calls, (\d+) phase calls',
          'z80_attempts z80_calls z80_phases'),
         (r'(\d+) AOT ticks, (\d+) reference ticks', 'z80_phase_ticks z80_reference_ticks'),
@@ -88,16 +91,21 @@ def replay_stats(log):
             fields['z80_calls'] + fields['z80_chained'] != fields['z80_instructions'] or
             fields['z80_calls'] > fields['z80_attempts']):
         raise ValueError('Inconsistent Z80 counters')
+    transfers = fields['callback_calls'] + fields['callback_tails']
+    if (fields.pop('callback_trace_cycles') != fields['callback_cycles'] or
+            fields['callback_literal'] + fields['callback_table'] != transfers or
+            fields['callback_linked'] + fields['callback_deferred'] != transfers):
+        raise ValueError('Inconsistent callback counters')
     sites = {}
-    trace = r'RAM stub: frame=(\d+) pc=(\w+) op=(\w+) target=(\w+) origin=(\w+) cycles=(\d+)'
-    for frame, pc, op, target, origin, cycles in re.findall(trace, log):
-        site = sites.setdefault((pc, op, target, origin), dict(pc=pc, opcode=op, target=target,
-                                last_block=origin, first_frame=int(frame), calls=0, cycles=0))
+    trace = r'Callback pc=(\w+) target=(\w+) writers=(\S+) cycles=(\d+)'
+    for pc, target, writers, cycles in re.findall(trace, log):
+        site = sites.setdefault((pc, target, writers), dict(pc=pc, target=target, writers=writers,
+                                calls=0, cycles=0))
         site['cycles'] += int(cycles)
         site['calls'] += 1
-    if (sum(s['calls'] for s in sites.values()) != fields['ram_instructions'] or
-            sum(s['cycles'] for s in sites.values()) != fields['ram_cycles']):
-        raise ValueError('RAM trace does not match counters')
+    if (sum(s['calls'] for s in sites.values()) != transfers + fields['callback_skips'] or
+            sum(s['cycles'] for s in sites.values()) != fields['callback_cycles']):
+        raise ValueError('Callback trace does not match counters')
     return fields, list(sites.values())
 
 
@@ -108,7 +116,7 @@ ALLOWED = frozenset({'guest_state', 'guest_bus', 'bios_hle', 'guest_timing', 'vi
 def classify(evidence, counters):
     found = {name for section in evidence.values() for name in section}
     reasons = found - ALLOWED
-    for key in ('ram_cycles', 'ram_instructions', 'fallback_cycles', 'fallback_steps',
+    for key in ('fallback_cycles', 'fallback_steps',
                 'z80_attempts', 'z80_calls', 'z80_phases', 'z80_reference_ticks'):
         if counters.get(key):
             reasons.add(key)
@@ -132,11 +140,8 @@ def audit(args, report):
     report['sha256'] = {p.name: fingerprint(p) for p in inputs}
     report['compiler'] = subprocess.check_output([cc, '-v'], stderr=subprocess.STDOUT, text=True).splitlines()[-1]
     report['python'] = sys.version.split()[0]
-    extra = ['--static-callbacks'] if args.static_callbacks else []
-    if args.static_callbacks:
-        env['NGL_TRACE_CALLBACKS'] = '1'
     with (work / 'build.log').open('wb') as out:
-        subprocess.run([sys.executable, '-IB', tool, media, *extra, '--media-only', '--jobs', '1', '--work', work],
+        subprocess.run([sys.executable, '-IB', tool, media, '--media-only', '--jobs', '1', '--work', work],
                        env=env, stdout=out, stderr=out, check=True, timeout=3600)
     lib = work / 'game.so'
     report['sha256']['game.so'] = fingerprint(lib)
@@ -144,7 +149,7 @@ def audit(args, report):
     report['dependencies'] = inspect_build(exe, work)
     report.update(classify(report['dependencies'], {}))
     hashes = work / 'frames.hash'
-    env.update(NGL_TRACE_RAM_STUBS='1', NGL_HASHLOG=str(hashes))
+    env.update(NGL_TRACE_CALLBACKS='1', NGL_HASHLOG=str(hashes))
     command = [exe, media, '--no-card', '--headless', str(args.frames), '--recomp', lib]
     if args.mvs:
         command.append('--mvs')
@@ -166,24 +171,7 @@ def audit(args, report):
         raise ValueError('Missing board')
     report['board'] = board[1]
     stats, sites = replay_stats(log)
-    if args.static_callbacks:
-        match = re.search(r'Static callbacks: (\d+) calls, (\d+) skips, (\d+) tails, (\d+) cycles', log)
-        if not match or report['generation'] != 6:
-            raise ValueError('Missing callback pilot evidence')
-        calls, skips, tails, cycles = map(int, match.groups())
-        trace = re.findall(r'Callback pc=\w+ target=\w+ writers=\S+ cycles=(\d+)', log)
-        if len(trace) != calls + skips + tails or sum(map(int, trace)) != cycles:
-            raise ValueError('Inconsistent callback trace')
-        targets = re.search(r'Callback targets: (\d+) literal, (\d+) table, (\d+) linked, (\d+) deferred, (\d+) mapping checks', log)
-        if not targets:
-            raise ValueError('Missing callback target evidence')
-        literal, table, linked, deferred, checks = map(int, targets.groups())
-        if literal + table != calls + tails or linked + deferred != calls + tails:
-            raise ValueError('Inconsistent callback target counters')
-        stats.update(callback_literal=literal, callback_table=table, callback_linked=linked,
-                     callback_deferred=deferred, callback_checks=checks)
-        stats.update(callback_calls=calls, callback_skips=skips, callback_tails=tails, callback_cycles=cycles)
-    report.update(counters=stats, ram_sites=sites, **classify(report['dependencies'], stats))
+    report.update(counters=stats, callback_sites=sites, **classify(report['dependencies'], stats))
     if stats['frames'] != args.frames or len(hashes.read_bytes().splitlines()) != args.frames:
         raise ValueError('Incomplete replay')
     report['sha256']['frames.hash'] = fingerprint(hashes)
@@ -203,7 +191,6 @@ def main():
     parser.add_argument('--bin', type=Path, default=ROOT / 'build/appimage')
     parser.add_argument('--frames', type=int, default=3000)
     parser.add_argument('--seed', type=int)
-    parser.add_argument('--static-callbacks', action='store_true', help='use Linux callback pilot tools')
     parser.add_argument('--mvs', action='store_true')
     parser.add_argument('--reference', type=Path, help='expected frame hash log')
     args = parser.parse_args()

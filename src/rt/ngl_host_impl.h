@@ -32,14 +32,12 @@ void     ngl_verify_io(void) { ngl_h->verify_io(); }
 void     ng_set_sr(uint16_t sr) { ngl_h->set_sr(sr); }
 void     ng_exception(int vector, uint32_t ret_pc) { ngl_h->exception(vector, ret_pc); }
 void     ng_bad_dispatch(uint32_t pc) { ngl_h->bad_dispatch(pc); }
-#ifdef NGL_STATIC_CALLBACKS
 uint8_t *ngl_p_callback_pages;
 void ngl_callback_invalidate(uint32_t a) { ngl_h->callback_invalidate(a); }
 void ngl_bind_pointer(uint32_t a, unsigned offset, uint32_t value, uint32_t writer, uint32_t source)
 { ngl_h->bind_pointer(a, offset, value, writer, source); }
 void ngl_bind_skip(uint32_t a, unsigned offset, uint32_t value, uint32_t writer) { ngl_h->bind_skip(a, offset, value, writer); }
 void ngl_bind_branch(uint32_t a, unsigned offset, uint32_t value, uint32_t writer) { ngl_h->bind_branch(a, offset, value, writer); }
-#endif
 
 NGL_EXPORT int ngl_bind(const ngl_host_t *h)
 {
@@ -48,9 +46,7 @@ NGL_EXPORT int ngl_bind(const ngl_host_t *h)
     ngl_p_cpu = h->cpu; ngl_p_cycles = h->cycles; ngl_p_next_event = h->next_event; ngl_p_icount = h->icount;
     ngl_p_pc_hi = h->pc_hi; ngl_p_ram = h->ram; ngl_p_code_page = h->code_page;
     ngl_p_verify = h->verify; ngl_p_cart = h->cart;
-#ifdef NGL_STATIC_CALLBACKS
     ngl_p_callback_pages = h->callback_pages;
-#endif
     return 0;
 }
 

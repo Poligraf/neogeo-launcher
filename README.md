@@ -1,8 +1,9 @@
 # Neo Geo Launcher
 
 Play Neo Geo cartridge and CD games on Linux and Windows. The launcher translates each game's 68000 main
-program and Z80 sound program to C and compiles them for your CPU. The hardware around them is still emulated:
-the video and sound chips and the timing. The BIOS is replaced by the launcher's own code.
+program to C and compiles it for your CPU. Every instruction of the Z80 sound program is found ahead of time
+and linked to precompiled native code. The hardware around them is still emulated: the video and sound chips,
+the CD drive and the timing. The BIOS is replaced by the launcher's own code.
 
 You bring your own cartridge sets and disc images. No game data or BIOS files are included, and everything
 the launcher builds stays on your computer.
@@ -23,33 +24,45 @@ If you want to support the project, you can buy me a döner:
 
 | System | Formats | Notes |
 |---|---|---|
-| **AES / MVS** | MAME/FBNeo ZIP sets and `.neo` files | [Home or arcade mode](#home-and-arcade-mode) |
+| **AES / MVS** | MAME/FBNeo sets (ZIP or 7z) and `.neo` files | [Home or arcade mode](#home-and-arcade-mode) |
 | **Neo Geo CD** | CHD, CUE (BIN, ISO, MP3, WAV) and ISO images, also packed in a ZIP | CD audio and memory card |
 
 - A library you can use with a gamepad, with filters and play time per game.
-- Key and button mapping for all games or for individual games.
+- Key and button mapping for all games or for individual games, a chosen gamepad per player.
 - 10 save slots per game, optionally loading the latest one when a game starts.
+- Run-ahead for lower input lag and rewind.
 - CRT shaders, a 304- or 320-pixel picture width before shaders and an integer scale limit for fullscreen.
 - Borderless or exclusive fullscreen. On VRR displays games can run at their original refresh rate
   (59.60 Hz at home, 59.19 Hz in the arcade), otherwise at 60 Hz with vsync.
 - Region, soft DIPs and CPU speed per game.
+- Online play with rollback for two players, up to four on the four-player board, by address or by
+  code (experimental).
 - Updates from inside the launcher, optionally checked automatically at startup.
 - Game titles from a DAT file in the ROM folder.
 
-### What's new in 0.19
+### What's new in 0.20
 
-- Games run without a CPU interpreter. Translations from earlier versions have to be rebuilt once,
-  see [Why games are translated again](#why-games-are-translated-again-in-019).
-- Neo Geo CD games as CUE sheets with ISO, BIN, MP3 or WAV files, single ISO images and ZIPs.
-- Auto picture width for Neo Geo CD games.
-- Game titles can come from a DAT file in the ROM folder.
-- Optional automatic update checks and installation.
-- On Windows the library returns to the foreground when a game ends.
-- Fixed garbled text with some encrypted .neo files.
-- When a game allows interrupts again, a waiting interrupt now starts one instruction later. A game whose
-  interrupts follow each other very closely no longer stays black, as it did here and in other emulators.
-  Timing in some other games shifts by a few CPU cycles. If a game behaves differently than before, please
-  open an issue.
+- No game instruction runs from RAM any more: jump stubs that a few games build there now lead straight to
+  compiled code. Save states of these games (the World Heroes series) made with earlier versions cannot be
+  loaded.
+- Interrupts are taken at the same instruction as on the 68000, and the raster timer follows the hardware more
+  closely. The interrupt delay added in 0.19 is gone. Every game is translated again once, see
+  [Why games are translated again](#why-games-are-translated-again).
+- Cleaner sound: the sound chip is resampled with a proper filter, so high tones keep their level and no longer
+  turn into noise. The mix follows the MiSTer core, so the overall volume is about 6 dB lower than before.
+- A new CD music track no longer starts with a short remainder of the previous one.
+- With *Frame rate* set to 60 Hz, games no longer run too fast when vsync does not wait for the display.
+- Online play (experimental): host or join a game under *Play Online* in the game options, by address or, for
+  two players over the internet without port forwarding, by exchanging codes. See the
+  [manual](docs/MANUAL.md#playing-online). It has not been tested widely yet; please
+  [open an issue](https://github.com/vornoff/neogeo-launcher/issues) if something goes wrong.
+- Run-ahead (1 or 2 frames) makes games react earlier to your input; rewind goes back in time while you hold R
+  or the right stick button. Both are off by default. See the
+  [manual](docs/MANUAL.md#run-ahead-and-rewind).
+- Each player can be given a particular gamepad, and the gamepad buttons for the in-game menu can be chosen.
+- Screenshots (F12 or the in-game menu) are saved as PNG in a `screenshots` folder.
+- A portable AppImage keeps its translations and saves in its `.home` folder even when `XDG_CACHE_HOME` or
+  `XDG_DATA_HOME` is set.
 
 All earlier changes are in the [changelog](CHANGELOG.md).
 
@@ -58,32 +71,46 @@ All earlier changes are in the [changelog](CHANGELOG.md).
 
 ### How a game becomes native
 
-Before you play a game for the first time, the launcher translates its 68000 main program and its Z80
-sound program to C and compiles both for your CPU. This takes a few minutes per game. Press *Play* and the
+Before you play a game for the first time, the launcher translates its 68000 main program to C, finds every
+instruction of its Z80 sound program and compiles both for your CPU. This takes a few minutes per game. Press *Play* and the
 game starts as soon as its translation is ready, or prepare everything in advance with *Translate all
-games* in the main menu. A failed translation shows its reason under *Game Options → Error*.
+games* in the main menu. A failed translation shows its reason under *Game Options → Info → Error*.
 
-From then on the game's code runs only as compiled code, without a CPU interpreter. Everything is found
-and translated from your game files before you play. If a game reaches code the translation missed, it
-stops, returns to the library and logs the address. Please report such cases. A few games write tiny jump
-stubs into RAM while they run; these few instructions are carried out directly.
+Everything is found and translated from your game files before you play. If a game reaches code the
+translation missed, it stops, returns to the library and logs the address. Please report such cases.
 
-This only concerns the game's program code. The console hardware stays emulated, as in any emulator.
+#### What is compiled and what is emulated
 
-#### Why games are translated again in 0.19
+An emulator reads each game instruction while you play and works out what it does. The launcher does this once,
+before you play: both programs of the game, the 68000 main program and the Z80 sound program, become native code
+for your CPU. No game instruction is interpreted while the game runs, and none is read from RAM: code that a
+game copies or decodes into RAM, and the small jump stubs a few games build there, are found in the game files
+and lead to code compiled in advance.
 
-Up to 0.18 the launcher contained CPU interpreters. The Z80 sound program always ran in one, and when a
-game reached 68000 code the translation had missed, the interpreter ran that part. Version 0.19 removes
-both interpreters to come closer to a complete static recompilation, where all game code is compiled
-before playing. Translations made by earlier versions relied on the interpreter and do not contain the
-sound program, so every game needs a new translation once.
+The hardware those programs talk to is still emulated: the video chip, the YM2610 sound chip, timers and
+interrupts, the CD drive and the memory card. The BIOS is replaced by the launcher's own code. These models
+follow the original timing closely, because many games depend on it. The original slowdown in busy scenes is
+kept as well; to play without it, raise *CPU speed* in the game's settings.
+
+Most of the computing time goes into these hardware models, not into the compiled game code. The translation
+therefore does not make the launcher much faster than a good emulator. What it changes is how the game's own
+code runs: as compiled code instead of being interpreted.
+
+Not every jump can be resolved before playing: many games jump through addresses they compute or keep in RAM.
+For these the launcher looks up the target among the routines compiled in advance while the game runs, and the
+Z80 sound program steps from one compiled instruction to the next the same way. A lookup only selects compiled
+code. An address without compiled code stops the game, as described above.
+
+#### Why games are translated again
+
+A translation records for every instruction how the 68000 handles interrupts, and since 0.20 how the jump
+stubs in RAM lead to compiled code. Both changed in 0.20, so every game needs a new translation once. Up to
+0.18 the launcher also contained CPU interpreters for code the translation had missed; since 0.19 they are
+gone.
 
 The launcher does not start these translations on its own. Games with an old translation show *Outdated*
 in the library. Press *Play* to translate and start a game, choose *Translate all games*, or turn on
 *Settings → Auto-retranslate old games* to rebuild them in the background.
-
-The original hardware's timing is kept, including its slowdown in busy scenes. If you'd rather play without
-it, raise *CPU speed* in the game's settings.
 
 ### Home and arcade mode
 
@@ -98,10 +125,8 @@ Games with a four-player arcade version show up twice in the library, once for e
 
 ### Your own shader presets
 
-crt-guest-advanced, crt-royale, crt-aperture and other presets are included. To add your own, point
-*Settings → My presets folder* at a complete RetroArch `shaders_slang` folder, so the relative paths inside
-the presets keep working. In a game, open *Display → Preset → My presets*. Presets you use with RetroArch's
-Vulkan driver work too. Large presets can take a moment to load.
+crt-guest-advanced, crt-royale, crt-aperture and other presets are included. Your own RetroArch slang presets
+can be added with *Settings → My presets folder*, see the [manual](docs/MANUAL.md#your-own-shader-presets).
 
 ## Installation
 
@@ -171,6 +196,8 @@ the launcher stores its files.
 - **Virus scanners on Windows:** a scanner may block or delete a compiled game. Check its history, then
   choose *Translate again*.
 - Some arcade sticks and other controllers need an SDL gamepad mapping.
+- **Online play is experimental** and has not been tested widely. Connections by code do not work behind
+  some routers (for example many mobile networks); port forwarding on one side helps there.
 - Some games pick attract mode scenes based on timing, so their demos can play out differently than on
   the original hardware.
 - **macOS:** there is no package, but the launcher can be built from source (contributed, Intel Macs).
@@ -185,6 +212,8 @@ Please open an issue and include:
 - `launcher.log` from the cache folder: `user\cache\neogeo-launcher` on Windows,
   `~/.cache/neogeo-launcher` on Linux
 - if a translation failed, `recomp\<id>\recomp.log` from the same folder
+- for online play: how you connected (address or code), the number of players and the message the launcher
+  or the game window showed
 - on Windows, the full path of the launcher folder (you can replace your user name)
 
 ## License
@@ -201,6 +230,10 @@ Third-party components keep their own licences:
 - [libchdr](https://github.com/rtissera/libchdr) (CHD reader): BSD-3-Clause
 - [dr_mp3](https://github.com/mackron/dr_libs) (MP3 audio tracks): public domain or MIT No Attribution
 - [miniz](https://github.com/richgel999/miniz) (ZIP reader, shipped with libchdr): MIT
+- [LZMA SDK](https://www.7-zip.org/sdk.html) (7z reader, `third_party/lzma`): public domain
+- [GekkoNet](https://github.com/HeatXD/GekkoNet) (rollback for online play): BSD-2-Clause, with
+  [zpp_bits](https://github.com/eyalz800/zpp_bits): MIT
+- [libjuice](https://github.com/paullouisageneau/libjuice) (connections by code for online play): MPL-2.0
 - [Dear ImGui](https://github.com/ocornut/imgui): MIT
 - [librashader](https://github.com/SnowflakePowered/librashader) (loaded at run time): MPL-2.0
 - [SDL](https://github.com/libsdl-org/SDL) (window, input, sound): zlib
@@ -208,6 +241,9 @@ Third-party components keep their own licences:
 - MAME (cartridge protection algorithms, load layouts, game metadata): BSD-3-Clause
 - Shader presets and passes from [libretro/slang-shaders](https://github.com/libretro/slang-shaders) and
   others, each under its authors' licence, listed in `third_party/shaders/LICENSES.md`
+- Hardware references, not included: interrupt sampling points measured with
+  [fx68k](https://github.com/ijor/fx68k) in simulation, sound mix and timer behaviour checked against
+  [jt10](https://github.com/jotego/jt12) and the [NeoGeo MiSTer core](https://github.com/MiSTer-devel/NeoGeo_MiSTer)
 - Windows package only: [Python](https://www.python.org) embeddable package (PSF License) and
   [TinyCC](https://repo.or.cz/tinycc.git) (LGPL-2.1). All licence texts are in the package's `licenses\`
   folder.

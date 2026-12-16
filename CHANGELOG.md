@@ -4,6 +4,46 @@ The version is kept in `VERSION`, raised for every release and shown in the libr
 `neogeo-launcher --version`. Release tags are `v<version>`; the AppImage is named
 `NeoGeoLauncher-<version>-x86_64.AppImage`.
 
+## Unreleased
+
+- Run-ahead: games can react 1 or 2 frames earlier to input. Rewind: hold R or the right stick button to go
+  back in time. Both are off by default.
+- Each player can be given a particular gamepad; the gamepad buttons that open the in-game menu can be chosen.
+- Screenshots are saved as PNG in the `screenshots` folder of the data folder, also from the in-game menu.
+- Online play with rollback (experimental, not tested widely yet): *Play Online* in the game options hosts a
+  game or joins one by the host's address. Two players, up to four on the four-player board. Everyone plays with
+  the host's game settings. Two players can also connect by exchanging codes, without port forwarding. Uses
+  GekkoNet and libjuice. Please open an issue if something goes wrong.
+- The King of Fighters '98 to 2002 and SVC Chaos no longer return to the library in arcade mode (MVS). The
+  translation now finds the code these games decode into RAM (#54).
+- Art of Fighting resumes from pause again. The BIOS start and select state is kept as on the hardware (#56).
+- Cartridge sets packed as `.7z` are supported, as well as `neogeo.7z` and `aes.7z`.
+- On GNOME (Wayland) the launcher could start without showing its window. It no longer waits for the
+  desktop's accessibility service.
+- Quitting the launcher during a translation asks whether to cancel it or let it finish in the background.
+- Jump stubs that some games build in RAM are no longer carried out as instructions. The translation finds where
+  the game writes them and links each jump to compiled code. Save states of these games (the World Heroes
+  series) made with earlier versions cannot be loaded.
+- The raster timer raises a single interrupt when its reload value is 0, as on the hardware. The interrupt
+  delay added in 0.19 is removed again.
+- In the vertical blanking interval the raster timer is reloaded only once, at the same point as on the
+  hardware.
+- Cleaner sound: the sound chip's output is resampled with a proper filter and a steady sampling clock, so high
+  tones no longer fold back into the audible range as noise. The adjustment to the display's frame rate is part
+  of this single step, so high tones keep their level while playing.
+- The sound mix follows the MiSTer core: ADPCM-A volume in 0.75 dB steps and the core's channel balance, the
+  SSG volume curve and level, and CD music added at the same level as the sound chip. The overall volume is
+  therefore 6 dB lower than before. Neo Geo CD systems have no ADPCM-B memory.
+- Interrupts are taken at the same instruction as on the 68000: each instruction samples the interrupt line at
+  its own point before its end, and STOP waits on the 68000's 4 cycle grid.
+- Every game is translated again once (interrupt timing and the jump stubs in RAM).
+- A new CD music track no longer starts with a short remainder of the previous one.
+- Save states keep the sound filter's state, so the sound after loading continues exactly.
+- A portable AppImage (a `.home` folder next to it) keeps translated games and save states in that folder even
+  when `XDG_CACHE_HOME` or `XDG_DATA_HOME` is set (issue #15).
+- With *Frame rate* set to 60 Hz, a game can no longer run faster than 60 frames per second when vsync does
+  not wait for the display (issue #52).
+
 ## 0.19 – 2026-12-14
 
 - Added optional automatic update checks and installation, with an update notice in the library header.

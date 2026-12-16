@@ -5,6 +5,7 @@
 #pragma once
 #include "input.h"
 #include "neoui.h"
+#include "settings.h"
 
 #include <functional>
 #include <optional>
@@ -16,6 +17,10 @@ namespace controls {
    that player uses, empty if none is connected */
 void open(neoui::Menu &menu, NglInputMap &map, std::function<void()> changed,
           std::function<std::string(int)> pad_name);
+/* the global CONTROLS page: also which gamepad each player uses and the gamepad combination for the menu
+   (settings.pad_id, pad_label, menu_combo, saved through changed()) */
+void open_global(neoui::Menu &menu, ngl::Settings &settings, std::function<void()> changed,
+                 std::function<std::string(int)> pad_name);
 void open_game(neoui::Menu &menu, const NglInputMap &global, std::optional<NglInputMap> &game,
                std::function<void()> changed, std::function<std::string(int)> pad_name);
 

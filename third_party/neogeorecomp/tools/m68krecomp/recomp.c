@@ -1794,6 +1794,9 @@ static uint8_t flags_at(uint32_t a) {
 
 /* ---- output ---- */
 
+int rc_lead_from_start(const insn_t *in);
+void rc_lead_stmt(FILE *o, const insn_t *in);
+
 static void emit_routine(FILE *o, int idx) {
     const routine_t *rt = &s_rt[idx];
     rc_ctx_t ctx = {rt->seed, rt->addrs, rt->n};
@@ -1803,23 +1806,27 @@ static void emit_routine(FILE *o, int idx) {
         int32_t *ow = owner_slot(rt->addrs[i]);
         if (ow && *ow == idx) fprintf(o, "    case 0x%06Xu: goto L_%06X;\n", rt->addrs[i], rt->addrs[i]);
     }
-    fprintf(o, "    default: ng_bad_dispatch(CPU.pc); return;\n    }\n");
+    fprintf(o, "    default: ng_bad_dispatch(CPU.pc); return;\n    }\n    int64_t t0 = 0; (void)t0;\n");
     for (int i = 0; i < rt->n; i++) {
         uint32_t a = rt->addrs[i];
         const insn_t *in = decode_at(a);
         fprintf(o, "L_%06X: /* %04X %s */\n    ", a, in->opcode, op_name(in->op));
+        if (rc_lead_from_start(in)) fprintf(o, "t0 = ng_cycles; ");
         rc_emit_insn(o, &ctx, in);
         uint32_t next = a + (uint32_t)in->len;
         if (s_exact && (in->op == OP_MOVE_TO_SR || in->op == OP_ANDI_SR || in->op == OP_ORI_SR || in->op == OP_EORI_SR)) {
             /* mask changed: back to the dispatcher so that a pending interrupt is taken immediately */
-            fprintf(o, "    CPU.pc = 0x%06Xu | ng_pc_hi; return;\n", next);
+            fprintf(o, "    "); rc_lead_stmt(o, in);
+            fprintf(o, "CPU.pc = 0x%06Xu | ng_pc_hi; return;\n", next);
             continue;
         }
-        if (s_exact && falls_through(in->op))
-            fprintf(o, "    if (ng_cycles >= ng_next_event) { CPU.pc = 0x%06Xu | ng_pc_hi; return; }\n", next);
+        if (s_exact && falls_through(in->op)) {
+            fprintf(o, "    if (ng_cycles >= ng_next_event) { "); rc_lead_stmt(o, in);
+            fprintf(o, "CPU.pc = 0x%06Xu | ng_pc_hi; return; }\n", next);
+        }
         if (falls_through(in->op) && (i + 1 >= rt->n || rt->addrs[i + 1] != next)) {
             if (rc_in_routine(&ctx, next)) fprintf(o, "    goto L_%06X;\n", next);
-            else fprintf(o, "    CPU.pc = 0x%06Xu | ng_pc_hi; return;\n", next);
+            else { fprintf(o, "    "); rc_lead_stmt(o, in); fprintf(o, "CPU.pc = 0x%06Xu | ng_pc_hi; return;\n", next); }
         }
     }
     fprintf(o, "}\n");
@@ -1855,7 +1862,6 @@ static uint8_t *code_cover(const region_t *r) {
     return cov;
 }
 
-#ifdef NGL_STATIC_CALLBACKS
 /* Collect only decoded stores in this module. Require a complete layout on the
  * same address register. Actual object identity is checked at each write. */
 enum { CALL_WORD = 1, SKIP_WORD = 2, TAIL_WORD = 4, POINTER = 8 };
@@ -1959,10 +1965,8 @@ static void emit_callback_edges(FILE *out) {
     if (!count) fprintf(out, "    {0},\n");
     fprintf(out, "};\nconst size_t %scallback_count = %zu;\n", s_prefix, count);
 }
-#endif
 
 static int write_output(const char *dir, int nfiles, const char *game) {
-#ifdef NGL_STATIC_CALLBACKS
     memset(fields, 0, sizeof fields);
     for (int i = 0; i < s_nrt; i++)
         for (int j = 0; j < s_rt[i].n; j++) {
@@ -1970,7 +1974,6 @@ static int write_output(const char *dir, int nfiles, const char *game) {
             int kind = field_kind(in);
             if (kind) fields[in->dst.reg][in->dst.disp + 32768] |= kind;
         }
-#endif
     char hname[96];
     snprintf(hname, sizeof(hname), "%srecomp_common.h", s_prefix);
     FILE *h = open_out(dir, hname);
@@ -1980,9 +1983,7 @@ static int write_output(const char *dir, int nfiles, const char *game) {
                "#ifdef _MSC_VER\n#pragma warning(disable: 4102 4189 4244 4146 4018)\n#endif\n"
                "#if defined(__GNUC__)\n#pragma GCC diagnostic ignored \"-Wunused-label\"\n"
                "#pragma GCC diagnostic ignored \"-Wunused-variable\"\n#endif\n", k_banner);
-#ifdef NGL_STATIC_CALLBACKS
     fprintf(h, "#define NGL_CALLBACK_ABI 6\n");
-#endif
     fclose(h);
 
     for (int f = 0; f < nfiles; f++) {
@@ -2016,9 +2017,7 @@ static int write_output(const char *dir, int nfiles, const char *game) {
     }
     fprintf(t, "};\nconst size_t %sng_recomp_count = %zu;\n", s_prefix, count);
 
-#ifdef NGL_STATIC_CALLBACKS
     emit_callback_edges(t);
-#endif
     /* NGL: bytes covered by translated instructions as ranges [start, end). The runtime uses them to detect
      * writes into translated code (self-modifying/overwritten code). */
     fprintf(t, "\nconst uint32_t %sng_code_ranges[][2] = {\n", s_prefix);

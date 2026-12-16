@@ -1,7 +1,7 @@
 /* Library frontend (Dear ImGui + SDL2). Runs when neogeo-launcher is started without a game argument.
  *
  * - ROM folders from ~/.config/neogeo-launcher/launcher.ini are scanned for Neo Geo CD images (.chd/.cue)
- *   and cartridge sets (.zip and .neo, checked with cart_probe()).
+ *   and cartridge sets (.zip, .7z and .neo, checked with cart_probe()).
  * - Every game has a cache id (neogeo-launcher <game> --print-id, computed in the background and remembered
  *   in ~/.cache/neogeo-launcher/library_ids.tsv). The status comes from the cache directory:
  *   game.so = native, .running = translation in progress, otherwise a translation is needed.
@@ -50,6 +50,8 @@
 
 extern "C" {
 #include "recomp_rt.h"
+#include "netplay.h"
+#include "pad_assign.h"
 const char *cart_title(const char *set, const char **year, const char **maker);
 const char *cart_canonical_set(const char *set);
 bool cart_probe(const char *path, bool *kizuna);
@@ -192,7 +194,7 @@ void scan_dir(const std::string &dir, int depth, std::vector<Game> &out)
         } else if (char cd_title[256]; x == "zip" && disc_archive_is_cd(p.c_str(), cd_title, sizeof cd_title)) {
             g.sys = Sys::CD;                     /* CD image (CUE sheet or ISO) packed in a ZIP */
             g.title = cd_title;
-        } else if (x == "neo" || x == "zip") {
+        } else if (x == "neo" || x == "zip" || x == "7z") {
             bool kizuna;
             if (!cart_probe(p.c_str(), &kizuna)) continue;
             g.sys = Sys::AES;
@@ -202,7 +204,7 @@ void scan_dir(const std::string &dir, int depth, std::vector<Game> &out)
                 out.push_back(g);
                 g.four_player = 1;
                 set_cart_title(g, "kizuna4p");
-            } else if (x == "zip") {
+            } else if (x == "zip" || x == "7z") {
                 std::string stem = stem_of(p);
                 const char *set = cart_canonical_set(stem.c_str());
                 if (!strcasecmp(set, "kizuna") || !strcasecmp(set, "kizuna4p")) g.title = stem;
@@ -504,6 +506,7 @@ void cancel_job()
     if (g_job) plat_stop(g_job);
 }
 
+
 void enqueue(const std::string &path)
 {
     if (path == g_job_path) return;
@@ -607,9 +610,12 @@ SDL_Window *g_win = nullptr;   /* the library window */
 #ifdef _WIN32
 bool g_library_hidden = false;   /* hidden once for the running game; the game shows it again when it ends */
 #endif
+std::vector<std::string> g_launch_extra;   /* online play: --netplay ... for the next start */
 void launch(const Game &g, bool interpreter)
 {
     std::vector<std::string> args = { g_exe, g.path, "--scale", std::to_string(g_cfg.scale) };
+    args.insert(args.end(), g_launch_extra.begin(), g_launch_extra.end());
+    g_launch_extra.clear();
     if (g_cfg.fullscreen) args.push_back("--fullscreen");
 #ifdef NGL_AOT_ONLY_68K
     args.push_back("--no-auto-recomp");  // the library owns the queue
@@ -638,7 +644,39 @@ using neoui::Page;
 using neoui::upper;
 neoui::Menu ui;
 std::vector<SDL_GameController *> g_pads;
+
 bool g_quit = false;
+bool g_quit_asking = false;
+
+/* Quit, but ask first while this library translates: the running translation can be cancelled together with
+   its compiler processes, or finish in the background (games still queued are not translated then). */
+void request_quit()
+{
+    if (!g_job) { g_quit = true; return; }
+    if (g_quit_asking) return;
+    g_quit_asking = true;
+    ui.push("QUIT LAUNCHER", []() {
+        std::vector<Row> rows;
+        std::string busy = stem_of(g_job_path);
+        if (!g_queue.empty()) busy += "  +" + std::to_string(g_queue.size()) + " QUEUED";
+        rows.push_back(neoui::info("TRANSLATING", upper(busy)));
+        rows.push_back(neoui::action("CANCEL TRANSLATIONS AND QUIT", []() {
+            g_queue.clear();
+            play_after_translation.clear();
+            cancel_job();
+            for (int i = 0; i < 40 && g_job && !plat_poll(g_job, nullptr); i++) SDL_Delay(50);   /* up to 2 s */
+            poll_jobs();
+            g_quit = true;
+        }, "the game is translated again next time"));
+        rows.push_back(neoui::action("QUIT AND KEEP TRANSLATING", []() { g_quit = true; },
+                                     g_queue.empty() ? "it finishes in the background" : "the running one finishes, queued games are not translated"));
+        rows.push_back(neoui::action("BACK", []() { g_quit_asking = false; ui.pop(); }));
+        return rows;
+    }, [](int key, int) {
+        if (key == neoui::K_BACK) g_quit_asking = false;
+        return false;
+    });
+}
 
 void apply_library_fullscreen()
 {
@@ -766,8 +804,12 @@ void pop_to(size_t depth) { while (ui.pages.size() > depth) ui.pages.pop_back();
 
 std::string library_pad_name(int player)
 {
-    if (player >= (int)g_pads.size()) return "";
-    const char *name = SDL_GameControllerName(g_pads[(size_t)player]);
+    SDL_GameController *as[NGI_PLAYERS];
+    const char *ids[NGI_PLAYERS];
+    for (int p = 0; p < NGI_PLAYERS; p++) ids[p] = g_cfg.pad_id[p].c_str();
+    ngl_pad_assign(g_pads.data(), (int)g_pads.size(), ids, NGI_PLAYERS, as);
+    if (player < 0 || player >= NGI_PLAYERS || !as[player]) return "";
+    const char *name = SDL_GameControllerName(as[player]);
     return name ? name : "GAMEPAD";
 }
 
@@ -802,7 +844,7 @@ void settings_page()
                 pop_to(depth);
                 ui.say("FOLDER ADDED: " + d);
             });
-        }, "CD images (.chd, .cue, .iso, or packed in a .zip), cartridge sets (.zip, MAME/FBNeo naming) and .neo files"));
+        }, "CD images (.chd, .cue, .iso, or packed in a .zip), cartridge sets (.zip or .7z, MAME/FBNeo naming) and .neo files"));
         rows.push_back(neoui::header("GAMES"));
         rows.push_back(neoui::choice("DEFAULT REGION", { "JAPAN", "USA", "EUROPE" }, []() { return g_cfg.region; },
                                      [](int v) { g_cfg.region = v; save_settings(); }, "language, texts and censorship; per game in the game options"));
@@ -816,6 +858,12 @@ void settings_page()
                                      []() { return g_cfg.auto_load_state ? 1 : 0; },
                                      [](int v) { g_cfg.auto_load_state = v != 0; save_settings(); },
                                      "resume from the newest usable save state when starting a game"));
+        rows.push_back(neoui::choice("RUN-AHEAD", { "OFF", "1 FRAME", "2 FRAMES" }, []() { return g_cfg.run_ahead; },
+                                     [](int v) { g_cfg.run_ahead = v; save_settings(); },
+                                     "the game reacts 1 or 2 frames earlier than on the hardware (more CPU)"));
+        rows.push_back(neoui::choice("REWIND", { "OFF", "ON" }, []() { return g_cfg.rewind ? 1 : 0; },
+                                     [](int v) { g_cfg.rewind = v != 0; save_settings(); },
+                                     "hold R or the right stick button (R3) while playing to go back in time"));
         rows.push_back(neoui::choice("AUTO-RETRANSLATE OLD GAMES", { "OFF", "ON" },
                                      []() { return g_cfg.auto_retranslate ? 1 : 0; },
                                      [](int v) {
@@ -846,7 +894,7 @@ void settings_page()
                                          if (g_cfg.fullscreen) apply_library_fullscreen();
                                      }, "shared by the library and games"));
         rows.push_back(neoui::page_row("CONTROLS", []() {
-            controls::open(ui, g_cfg.input, []() { save_settings(); }, library_pad_name);
+            controls::open_global(ui, g_cfg, []() { save_settings(); }, library_pad_name);
         }, "keyboard and gamepad bindings"));
         rows.push_back(neoui::choice("TEXT SIZE", { "SMALL", "MEDIUM", "LARGE" }, []() { return g_cfg.text_size; },
                                      [](int v) { g_cfg.text_size = v; save_settings(); },
@@ -1011,7 +1059,7 @@ void main_menu_page()
         rows.push_back(neoui::page_row("SETTINGS", []() { settings_page(); }));
         rows.push_back(neoui::page_row("UPDATES", []() { updates_page(); }));
         rows.push_back(neoui::action("RESCAN FOLDERS", []() { rescan(); refresh_meta(); start_id_worker(); ui.say("FOLDERS SCANNED"); }));
-        rows.push_back(neoui::action("QUIT LAUNCHER", []() { g_quit = true; }, "running translations continue in the background"));
+        rows.push_back(neoui::action("QUIT LAUNCHER", []() { request_quit(); }, "asks first while a translation is running"));
         return rows;
     }, [](int key, int) { if (key == neoui::K_START) { ui.pop(); return true; } return false; });
 }
@@ -1100,12 +1148,277 @@ std::string last_played_text(long long t)
     return b;
 }
 
+
+/* ---------- online play (netplay.h) --------------------------------------------------------------------------
+ * The library runs the lobby: the host waits on its port, the others join with the host's address. When every
+ * player is there, each side starts its game with the addresses (--netplay); the games then meet once more and
+ * take over the host's game settings. */
+struct OnlineState {
+    bool active = false;   /* lobby open */
+    std::string path;      /* game key */
+    bool host = true;
+    bool code = false;     /* this session connects by codes */
+    bool answered = false; /* host by code: the answer is in */
+    int players = 2;
+    np_lobby st{};
+    size_t depth = 0;      /* menu depth below the waiting page */
+    std::string edit;      /* host address while typing */
+} g_net;
+
+void online_cancel()
+{
+    if (!g_net.active) return;
+    if (g_net.code) netplay_code_close(); else netplay_lobby_close(true);
+    g_net.active = false;
+    pop_to(g_net.depth);
+}
+
+/* every loop pass while the lobby is open; true when something changed */
+bool online_poll()
+{
+    if (!g_net.active) return false;
+    np_lobby before = g_net.st;
+    bool had_code = g_net.code && netplay_code_local();
+    if (g_net.code) netplay_code_poll(&g_net.st); else netplay_lobby_poll(&g_net.st);
+    if (const char *dir = getenv("NGL_GUI_CODE_DIR")) {   /* test: this side's code to a file, the other's into the clipboard */
+        static bool put, got;
+        std::string mine = std::string(dir) + (g_net.host ? "/host.code" : "/answer.code");
+        std::string theirs = std::string(dir) + (g_net.host ? "/answer.code" : "/host.code");
+        if (!put && netplay_code_local()) {
+            if (FILE *f = fopen(mine.c_str(), "w")) { fputs(netplay_code_local(), f); fclose(f); put = true; }
+        }
+        if (!got) if (FILE *f = fopen(theirs.c_str(), "r")) {
+            char b[4000]; size_t n = fread(b, 1, sizeof b - 1, f); b[n] = 0; fclose(f);
+            if (n) { got = true; std::string s = b; SDL_SetClipboardText(s.c_str()); if (g_net.host) { netplay_code_answer(s.c_str()); g_net.answered = true; } }
+        }
+    }
+    if (g_net.code && !had_code && netplay_code_local() && g_net.st.state == 0) {   /* the code is ready: copy it */
+        SDL_SetClipboardText(netplay_code_local());
+        ui.say(g_net.host ? "CODE COPIED. SEND IT TO THE OTHER PLAYER" : "ANSWER CODE COPIED. SEND IT TO THE HOST", 8000);
+        return true;
+    }
+    if (g_net.st.state < 0) {
+        g_net.active = false;
+        if (g_net.code) netplay_code_close(); else netplay_lobby_close(false);
+        pop_to(g_net.depth);
+        ui.say("ONLINE: " + upper(netplay_error()), 8000);
+        return true;
+    }
+    if (g_net.st.state == 1) {
+        g_net.active = false;
+        if (g_net.code) netplay_code_close(); else netplay_lobby_close(false);
+        pop_to(g_net.depth);
+        g_launch_extra = { "--netplay", g_net.st.spec, "--net-delay", std::to_string(g_cfg.net_delay) };
+        play(g_net.path, false);
+        return true;
+    }
+    return before.joined != g_net.st.joined || before.player != g_net.st.player;
+}
+
+/* the host's address: typed on the keyboard (Enter keeps it, Esc or B leaves it), Ctrl+V pastes */
+void online_edit_address()
+{
+    g_net.edit = g_cfg.net_host;
+    ui.capture([](const SDL_Event *e) {
+        if (e->type == SDL_CONTROLLERBUTTONDOWN) return e->cbutton.button == SDL_CONTROLLER_BUTTON_B;
+        if (e->type != SDL_KEYDOWN) return false;
+        SDL_Keycode k = e->key.keysym.sym;
+        bool shift = e->key.keysym.mod & KMOD_SHIFT, ctrl = e->key.keysym.mod & KMOD_CTRL;
+        if (k == SDLK_RETURN || k == SDLK_KP_ENTER) {
+            g_cfg.net_host = neoui::trim(g_net.edit);
+            save_settings();
+            return true;
+        }
+        if (k == SDLK_ESCAPE) return true;
+        if (k == SDLK_BACKSPACE) { if (!g_net.edit.empty()) g_net.edit.pop_back(); return false; }
+        if (k == SDLK_v && ctrl) {
+            if (char *c = SDL_GetClipboardText()) { g_net.edit += neoui::trim(c); SDL_free(c); }
+            return false;
+        }
+        char c = 0;
+        if (k == SDLK_COLON || (shift && (k == SDLK_PERIOD || k == SDLK_SEMICOLON))) c = ':';
+        else if (k == SDLK_PERIOD || k == SDLK_KP_PERIOD) c = '.';
+        else if (k >= SDLK_0 && k <= SDLK_9 && !shift) c = (char)k;
+        else if (k >= SDLK_KP_1 && k <= SDLK_KP_9) c = (char)('1' + (k - SDLK_KP_1));
+        else if (k == SDLK_KP_0) c = '0';
+        else if (k >= SDLK_a && k <= SDLK_z) c = (char)k;
+        else if (k == SDLK_MINUS && !shift) c = '-';
+        if (c && g_net.edit.size() < 100) g_net.edit += c;
+        return false;
+    }, 120000);
+}
+
+void online_start(const std::string &path)
+{
+    Game g = game_copy(path);
+#ifdef NGL_AOT_ONLY_68K
+    if (g.status != Status::Native) { ui.say("TRANSLATE THIS GAME FIRST"); return; }
+#endif
+    if (g.id.empty()) { ui.say("WAIT FOR THE GAME CHECK TO FINISH"); return; }
+    uint32_t id = (uint32_t)strtoul(g.id.c_str(), nullptr, 16);
+    bool ok = g_net.host ? netplay_lobby_host(g_cfg.net_port, g_net.players, id)
+                         : !g_cfg.net_host.empty() && netplay_lobby_join(g_cfg.net_host.c_str(), g_cfg.net_port, id);
+    if (!ok) { ui.say(g_cfg.net_host.empty() && !g_net.host ? "ENTER THE HOST'S ADDRESS FIRST" : "ONLINE: " + upper(netplay_error()), 8000); return; }
+    g_net.active = true;
+    g_net.code = false;
+    g_net.path = path;
+    g_net.st = np_lobby{};
+    g_net.st.player = g_net.host ? 0 : -1;
+    g_net.depth = ui.pages.size();
+    ui.push(g_net.host ? "HOSTING" : "JOINING", []() {
+        std::vector<Row> rows;
+        Row pl = neoui::info("PLAYERS", "");
+        pl.value = []() {
+            return g_net.st.players ? std::to_string(g_net.st.joined) + " OF " + std::to_string(g_net.st.players) : std::string("...");
+        };
+        rows.push_back(pl);
+        Row you = neoui::info("YOU ARE", "");
+        you.value = []() { return g_net.st.player < 0 ? std::string("...") : "PLAYER " + std::to_string(g_net.st.player + 1); };
+        rows.push_back(you);
+        if (g_net.host) {
+            char ip[64] = "";
+            std::string addr = netplay_local_ip(ip, sizeof ip) ? std::string(ip) : std::string("THIS COMPUTER");
+            if (g_cfg.net_port != 7000) addr += ":" + std::to_string(g_cfg.net_port);
+            rows.push_back(neoui::info("YOUR ADDRESS", addr));
+            rows.push_back(neoui::info("", "IN THE INTERNET: YOUR PUBLIC ADDRESS"));
+            rows.push_back(neoui::info("", "AND UDP PORT " + std::to_string(g_cfg.net_port) + " FORWARDED"));
+        } else rows.push_back(neoui::info("HOST", upper(g_cfg.net_host)));
+        rows.push_back(neoui::action("CANCEL", []() { online_cancel(); }));
+        return rows;
+    }, [](int key, int) {
+        if (key == neoui::K_BACK) { online_cancel(); return true; }
+        return false;
+    }, "A:OK  B:CANCEL", [path]() { return fit_title(path); });
+}
+
+/* by codes: the host's code first (copied when ready), the answer back; a joiner starts from the host's code */
+std::string clipboard_text()
+{
+    std::string s;
+    if (char *c = SDL_GetClipboardText()) { s = neoui::trim(c); SDL_free(c); }
+    return s;
+}
+
+void online_code_start(const std::string &path)
+{
+    Game g = game_copy(path);
+#ifdef NGL_AOT_ONLY_68K
+    if (g.status != Status::Native) { ui.say("TRANSLATE THIS GAME FIRST"); return; }
+#endif
+    if (g.id.empty()) { ui.say("WAIT FOR THE GAME CHECK TO FINISH"); return; }
+    uint32_t id = (uint32_t)strtoul(g.id.c_str(), nullptr, 16);
+    bool ok;
+    if (g_net.host) ok = netplay_code_host(g_cfg.net_port, id, g_cfg.net_stun.c_str());
+    else {
+        std::string c = clipboard_text();
+        if (c.rfind("NGL1.", 0) != 0) { ui.say("COPY THE HOST'S CODE FIRST, THEN JOIN", 8000); return; }
+        ok = netplay_code_join(g_cfg.net_port, id, g_cfg.net_stun.c_str(), c.c_str());
+    }
+    if (!ok) { ui.say("ONLINE: " + upper(netplay_error()), 8000); return; }
+    g_net.active = true;
+    g_net.code = true;
+    g_net.answered = false;
+    g_net.path = path;
+    g_net.st = np_lobby{};
+    g_net.depth = ui.pages.size();
+    ui.push(g_net.host ? "HOSTING BY CODE" : "JOINING BY CODE", []() {
+        std::vector<Row> rows;
+        Row st = neoui::info("STATUS", "");
+        st.value = []() -> std::string {
+            if (!netplay_code_local()) return "LOOKING FOR ADDRESSES";
+            if (g_net.st.joined > 1) return "CONNECTING";
+            if (g_net.host && !g_net.answered) return "WAITING FOR THE ANSWER CODE";
+            return "CONNECTING";
+        };
+        rows.push_back(st);
+        Row cp = neoui::action(g_net.host ? "COPY YOUR CODE" : "COPY YOUR ANSWER CODE", []() {
+            if (!netplay_code_local()) { ui.say("NOT READY YET"); return; }
+            SDL_SetClipboardText(netplay_code_local());
+            ui.say("COPIED");
+        }, g_net.host ? "send it to the other player (chat, mail)" : "send it back to the host");
+        rows.push_back(cp);
+        if (g_net.host)
+            rows.push_back(neoui::action("PASTE ANSWER CODE", []() {
+                std::string c = clipboard_text();
+                if (c.rfind("NGL1.", 0) != 0 || (netplay_code_local() && c == netplay_code_local())) {
+                    ui.say("COPY THE OTHER PLAYER'S ANSWER CODE FIRST", 8000);
+                    return;
+                }
+                if (!netplay_code_answer(c.c_str())) { ui.say("ONLINE: " + upper(netplay_error()), 8000); return; }
+                g_net.answered = true;
+                ui.say("CONNECTING");
+            }, "take the other player's answer code from the clipboard"));
+        rows.push_back(neoui::info("", "THE GAME STARTS WHEN BOTH ARE CONNECTED"));
+        rows.push_back(neoui::action("CANCEL", []() { online_cancel(); }));
+        return rows;
+    }, [](int key, int) {
+        if (key == neoui::K_BACK) { online_cancel(); return true; }
+        return false;
+    }, "A:OK  B:CANCEL", [path]() { return fit_title(path); });
+}
+
+void online_page(const std::string &path)
+{
+    ui.push("PLAY ONLINE", [path]() {
+        Game g = game_copy(path);
+        std::vector<Row> rows;
+        if (g.four_player != 1) g_net.players = 2;
+        if (g_net.players > 2) g_cfg.net_code = false;
+        rows.push_back(neoui::choice("ROLE", { "HOST", "JOIN" }, []() { return g_net.host ? 0 : 1; },
+                                     [](int v) { g_net.host = v == 0; },
+                                     "host: the others join you. join: the host's address or code"));
+        rows.push_back(neoui::choice("CONNECT BY", { "ADDRESS", "CODE" }, []() { return g_cfg.net_code ? 1 : 0; },
+                                     [](int v) {
+                                         if (v && g_net.players > 2) { ui.say("CODES ARE FOR TWO PLAYERS"); return; }
+                                         g_cfg.net_code = v != 0; save_settings();
+                                     },
+                                     "address: home network or forwarded port. code: two players over the internet"));
+        if (g_net.host && g.four_player == 1 && !g_cfg.net_code)
+            rows.push_back(neoui::choice("PLAYERS", { "2", "3", "4" }, []() { return g_net.players - 2; },
+                                         [](int v) { g_net.players = v + 2; }, "players on the four-player board"));
+        if (!g_net.host && !g_cfg.net_code) {
+            Row a = neoui::action("HOST ADDRESS", []() { online_edit_address(); },
+                                  "A: type it (Enter keeps it, Ctrl+V pastes). Port 7000 unless given as :port");
+            a.value = []() {
+                if (ui.capturing()) return upper(g_net.edit) + "_";
+                return g_cfg.net_host.empty() ? std::string("NOT SET") : upper(g_cfg.net_host);
+            };
+            rows.push_back(a);
+            rows.push_back(neoui::action("PASTE ADDRESS", []() {
+                if (char *c = SDL_GetClipboardText()) {
+                    std::string s = neoui::trim(c);
+                    SDL_free(c);
+                    if (!s.empty() && s.size() < 100) { g_cfg.net_host = s; save_settings(); ui.say("ADDRESS PASTED"); }
+                    else ui.say("NO ADDRESS IN THE CLIPBOARD");
+                }
+            }, "take the host's address from the clipboard"));
+        }
+        rows.push_back(neoui::number("PORT", []() { return std::to_string(g_cfg.net_port); }, [](int d) {
+            g_cfg.net_port = std::clamp(g_cfg.net_port + d, 1024, 65535);
+            save_settings();
+        }, "UDP port of this computer (7000)"));
+        rows.push_back(neoui::number("INPUT DELAY", []() { return std::to_string(g_cfg.net_delay) + " FRAMES"; }, [](int d) {
+            g_cfg.net_delay = std::clamp(g_cfg.net_delay + d, 0, 8);
+            save_settings();
+        }, "more delay: fewer rollbacks on long distances (2)"));
+        if (g_cfg.net_code)
+            rows.push_back(neoui::action(g_net.host ? "HOST GAME" : "JOIN WITH COPIED CODE", [path]() { online_code_start(path); },
+                                         g_net.host ? "makes a code for the other player; you play with your game settings"
+                                                    : "copy the host's code first; you play with the host's game settings"));
+        else
+            rows.push_back(neoui::action(g_net.host ? "HOST GAME" : "JOIN GAME", [path]() { online_start(path); },
+                                         "everyone plays with the host's game settings"));
+        return rows;
+    }, nullptr, "A:OK  B:BACK  <>:CHANGE", [path]() { return fit_title(path); });
+}
+
 void game_options_page(const std::string &path)
 {
     ui.push("GAME OPTIONS", [path]() {
         Game g = game_copy(path);
         std::vector<Row> rows;
         rows.push_back(neoui::action("PLAY", [path]() { play(path, false); }));
+        rows.push_back(neoui::page_row("PLAY ONLINE", [path]() { online_page(path); }, "play with others over the network"));
         rows.push_back(neoui::page_row("GAME SETTINGS", [path]() { game_settings_page(path); }, "region, system, CPU speed and soft DIPs"));
         rows.push_back(neoui::page_row("CONTROLS", [g]() {
             auto settings = std::make_shared<GameSettings>(load_game_settings(g));
@@ -1368,9 +1681,12 @@ int gui_main(const char *argv0)
         { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (g.path.find(t) != std::string::npos) { found = g.key(); break; } }
         if (!found.empty()) game_settings_page(found);
     }
-    if (const char *keys = getenv("NGL_GUI_KEYS"))   /* test: menu input (neoui::Key codes as letters a=1...); queued events:
-                                                        #<scancode>, key press; !<button>, gamepad button press */
+    /* test: menu input (neoui::Key codes as letters a=1...); queued events: #<scancode>, key press; !<button>, gamepad
+       button press; ~ waits 3 s before the rest */
+    const char *keys_later = nullptr;
+    auto gui_keys = [&keys_later](const char *keys) {
         for (const char *c = keys; *c; c++) {
+            if (*c == '~') { keys_later = c + 1; return; }
             if (*c >= 'a' && *c <= 'k') ui.input(*c - 'a' + 1);
             else if (*c == '#' || *c == '!') {
                 SDL_Event ev{};
@@ -1382,6 +1698,8 @@ int gui_main(const char *argv0)
                 c = end - 1;
             }
         }
+    };
+    if (const char *keys = getenv("NGL_GUI_KEYS")) gui_keys(keys);
     const char *shot = getenv("NGL_GUI_SHOT");
     std::string shot_path = shot ? shot : "";
     int shot_after = 2000;
@@ -1397,7 +1715,7 @@ int gui_main(const char *argv0)
             if (want != shown) { SDL_ShowCursor(want); shown = want; }
         }
         while (SDL_PollEvent(&e)) {
-            if (e.type == SDL_QUIT && !update_installing) done = true;
+            if (e.type == SDL_QUIT && !update_installing) request_quit();
             else if (e.type == SDL_RENDER_DEVICE_RESET) {
                 ImGui_ImplSDLRenderer2_DestroyDeviceObjects();
                 redraw = true;
@@ -1425,7 +1743,7 @@ int gui_main(const char *argv0)
             if (plat_poll(g_game, &code)) {
                 plat_free(g_game);
                 g_game = nullptr;
-                if (code == 10) { g_quit = true; continue; }   /* QUIT LAUNCHER in the game (main.c) */
+                if (code == 10 && !g_job) { g_quit = true; continue; }   /* QUIT LAUNCHER in the game (main.c) */
                 Uint32 window_flags = SDL_GetWindowFlags(win);
                 load_settings();                  /* the in-game menu may have changed them */
                 refresh_meta();                   /* play time, last start */
@@ -1436,6 +1754,7 @@ int gui_main(const char *argv0)
                     SDL_RaiseWindow(win);
                 apply_library_fullscreen();
                 if (code == 2 || code == 3) ui.say("GAME STOPPED. CHECK THE TRANSLATION");
+                if (code == 10) request_quit();   /* QUIT LAUNCHER in the game while translating */
                 last_status = 0;
                 redraw = true;
             } else {
@@ -1488,6 +1807,11 @@ int gui_main(const char *argv0)
 
         if (!update_installing) ui.poll(g_pads);
         if (g_game) continue;
+        if (keys_later && now - shot_t0 >= 3000) { const char *k = keys_later; keys_later = nullptr; gui_keys(k); redraw = true; }
+        if (g_net.active) {   /* online lobby: poll often, redraw a few times a second */
+            static Uint32 net_drawn;
+            if (online_poll() || now - net_drawn > 250) { redraw = true; net_drawn = now; }
+        }
 
         Uint32 since_draw = now - drawn_at;
         Uint32 flags = SDL_GetWindowFlags(win);

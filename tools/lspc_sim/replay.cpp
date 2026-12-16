@@ -97,7 +97,13 @@ int main(int argc, char **argv) {
      
       if (!t->bwe && pbw) { fprintf(o, "WS %03x %03x %04x %ld %04x\n", r, p, t->sva, now, t->svd_out); }
       pcw = t->cwe; pbw = t->bwe; }
-    { static int pt = 0; int ti = !t->ipl1 && t->ipl0; if (ti && !pt) fprintf(o, "IRQ %ld %d %d\n", now, (int)(now / 384), (int)(now % 384)); pt = ti; }
+    { static long tk = 0, pchg = 0, lp = 0, ln = 0; static int pp9 = -1; tk++;
+      if (t->pixelc != pp9) { pchg = tk; pp9 = t->pixelc; }
+      if (t->en68p) { lp = tk; }
+      if (t->en68n) { ln = tk; }
+      { static int pi = -1; int iv = t->ipl1 << 1 | t->ipl0; if (iv != pi && getenv("IPLLOG")) fprintf(o, "IPL %d->%d %ld %d %d  ticks since pixel %ld phi1 %ld\n", pi, iv, now, (int)(now / 384), (int)(now % 384), tk - pchg, tk - lp); pi = iv; }
+      static int pt = 0; int ti = !t->ipl1 && t->ipl0; if (ti && !pt) fprintf(o, "IRQ %ld %d %d  ticks since pixel %ld, phi1 %ld, phi2 %ld\n", now, (int)(now / 384), (int)(now % 384), tk - pchg, tk - lp, tk - ln); pt = ti;
+      if (getenv("PH68") && now > 5000 && now < 5003) fprintf(o, "PH tk %ld px %03x p %d n %d\n", tk, t->pixelc, t->en68p, t->en68n); }
     { static int pe = 0; if (lg && t->en6 && !pe) fprintf(o, "X %03x %03x %03x\n", r, p, t->pa); pe = t->en6; }
     if (d_fblog) { static int p2 = 0; int e2 = t->tb->PCK2_EN_N; if (lg && p2 && !e2) fprintf(o, "FB %03x %03x %d %04x %03x %d %06x\n", r, p, t->tb->FIX_BANK, t->tb->S_LATCH, t->tb->FIXMAP_ADDR & 0x7FF, t->cmc_type, (unsigned)t->pbus); p2 = e2; }
     if (d_srlog) { static unsigned ps = 0xFFFF; unsigned sa = t->sva; if (lg && sa != ps && sa < 0x7000 && t->bwe) fprintf(o, "SR %03x %03x %04x %04x\n", r, p, sa, t->tb->svq); ps = sa; }

@@ -9,7 +9,7 @@ module tb(
   output ipl0, output ipl1, output bnkb, output chbl, output hsync,
   output [1:0] vram_cycle,
   output [23:0] pbus, output pck1n, output ld1, output ld2,
-  output [11:0] pa, output en6,
+  output [11:0] pa, output en6, output en68p, output en68n,
   input [1:0] cmc_type
 );
   import "DPI-C" function longint crom_get(input int a);
@@ -37,7 +37,7 @@ module tb(
   wire PCK1_EN_P, PCK2_EN_P, PCK2_EN_N, nRESETP, DOTA, DOTB, CHBL_W, BNKB_W;
   wire CLK_EN_12M_N, CLK_EN_6MB, CLK_EN_1HB;
   clocks_sync CLKS(.CLK(clk), .CLK_EN_24M_P(en_p), .CLK_EN_24M_N(en_n), .nRESETP(nRESETP),
-    .CLK_24M(), .CLK_12M(), .CLK_68KCLK(), .CLK_68KCLKB(), .CLK_EN_68K_P(), .CLK_EN_68K_N(), .CLK_6MB(), .CLK_1HB(),
+    .CLK_24M(), .CLK_12M(), .CLK_68KCLK(), .CLK_68KCLKB(), .CLK_EN_68K_P(en68p), .CLK_EN_68K_N(en68n), .CLK_6MB(), .CLK_1HB(),
     .CLK_EN_12M(), .CLK_EN_12M_N(CLK_EN_12M_N), .CLK_EN_6MB(CLK_EN_6MB), .CLK_EN_1HB(CLK_EN_1HB));
   // NEO-273 address latches; ROM data from the launcher's graphics (ideal memory, valid one clock later)
   wire [19:0] C_LATCH; wire [15:0] S_LATCH; reg [3:0] C_LATCH_EXT;

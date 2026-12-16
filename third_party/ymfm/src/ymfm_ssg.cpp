@@ -172,14 +172,14 @@ void ssg_engine::clock()
 
 void ssg_engine::output(output_data &output)
 {
-	// volume to amplitude table, taken from MAME's implementation but biased
-	// so that 0 == 0
+	// NGL: volume to amplitude as in the jt10 of the MiSTer NeoGeo core: jt49 with COMP=1 (jt49_exp.v, 1 dB per
+	// envelope step), x48 so that the 2/3 of the mix to one output gives the core's x32 (jt12_top.v: psg << 5)
 	static int16_t const s_amplitudes[32] =
 	{
-		     0,   32,   78,  141,  178,  222,  262,  306,
-		   369,  441,  509,  585,  701,  836,  965, 1112,
-		  1334, 1595, 1853, 2146, 2576, 3081, 3576, 4135,
-		  5000, 6006, 7023, 8155, 9963,11976,14132,16382
+		  0*48,   7*48,   8*48,  10*48,  11*48,  12*48,  14*48,  15*48,
+		 17*48,  20*48,  22*48,  25*48,  28*48,  31*48,  35*48,  40*48,
+		 45*48,  50*48,  56*48,  63*48,  71*48,  80*48,  90*48, 101*48,
+		113*48, 127*48, 143*48, 160*48, 180*48, 202*48, 227*48, 255*48
 	};
 
 	// compute the envelope volume
@@ -216,12 +216,12 @@ void ssg_engine::output(output_data &output)
 			volume = envelope_volume;
 
 		// otherwise, scale the tone amplitude up to match envelope values
-		// according to the datasheet, amplitude 15 maps to envelope 31
+		// according to the datasheet, amplitude 15 maps to envelope 31; NGL: index {level, level bit 3} as in
+		// jt49.v
 		else
 		{
-			volume = m_regs.ch_amplitude(chan) * 2;
-			if (volume != 0)
-				volume |= 1;
+			uint32_t level = m_regs.ch_amplitude(chan);
+			volume = level * 2 + (level >> 3);
 		}
 
 		// convert to amplitude

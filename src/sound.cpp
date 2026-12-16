@@ -11,6 +11,7 @@ extern "C" {
 #include "z80.h"
 #include "ymfm_opn.h"
 #include <vector>
+#include <string>
 #include <algorithm>
 #include <cstring>
 #include <cmath>
@@ -192,14 +193,19 @@ public:
             if (type == ymfm::ACCESS_ADPCM_B) return address < ng->vromb_size ? ng->vromb[address] : 0;
             return 0;
         }
-        if (type == ymfm::ACCESS_ADPCM_A || type == ymfm::ACCESS_ADPCM_B)
-            return ng->pcm[address & 0xFFFFF];
+        /* CD: ADPCM-A reads the PCM RAM; ADPCM-B has no memory and reads $08 (MiSTer core, neogeo.sv:
+           "CD has no ADPCM-B") */
+        if (type == ymfm::ACCESS_ADPCM_A) return ng->pcm[address & 0xFFFFF];
+        if (type == ymfm::ACCESS_ADPCM_B) return 0x08;
         return 0;
     }
     void expire(uint32_t t) { m_engine->engine_timer_expired(t); }
 };
 
 static YmIf ymif;
+static FILE *ymlog_wr, *ymlog_out;     /* NGL_YMLOG, see ymlog_open */
+static uint64_t ym_clocks;
+static void ymlog_open(void);
 static ymfm::ym2610 *ym;
 static uint64_t pins;
 static constexpr uint16_t Z80_AOT_IM0_ORIGIN = 0xFFFE;
@@ -543,15 +549,172 @@ static double out_acc;                /* fraction of 44.1 kHz output samples */
 
 extern "C" int sound_output_rate(void) { return OUT_RATE; }
 
+/* Band-limited resampling of the YM2610 output to 44.1 kHz. The board outputs an analog signal, so content
+   above 22.05 kHz must not fold back into the audible band as it does when picking the nearest sample.
+   ymfm runs at its maximum fidelity, clock/16 (503 kHz): FM and ADPCM are held for 9 samples (the 55.9 kHz
+   rate of the chip's DAC), the SSG is resolved fully. Two steps:
+   1. decimation by 9 to 55.9 kHz (d1_*): Blackman windowed sinc, 241 taps, cutoff 27 kHz: flat to 20 kHz,
+      at least 79 dB down from 33.8 kHz (what would fold below 22.05 kHz), at least 75 dB above that;
+   2. 55.9 kHz to 44.1 kHz (rs_*): Blackman windowed sinc, 64 taps, cutoff 19.8 kHz: flat to 18 kHz, at least
+      64 dB down above 22.05 kHz; 256 phases, the delay is RS_HALF input samples. The coefficients are integers computed with basic
+   arithmetic only (no libm), so Linux and Windows give identical samples. The board's analog output stage is
+   not modelled: no schematic values for it are documented.
+   The read position runs on across frames with a fixed step (input samples per output sample, 32.32 fixed
+   point), so the sampling instants do not depend on how the samples are split into frames. RS_SLACK samples of
+   room on both sides absorb the small difference between the samples made and read in one frame. */
+static constexpr int RS_HALF = 32, RS_TAPS = 2 * RS_HALF, RS_PHASES = 256, RS_SLACK = 16;
+static constexpr int RS_HIST = 2 * RS_HALF + 2 * RS_SLACK;
+static constexpr int64_t RS_ONE = (int64_t)1 << 32;
+static constexpr int64_t RS_POS0 = (int64_t)(RS_HIST - RS_HALF - RS_SLACK) << 32;   /* nominal frame start */
+static constexpr double RS_CUTOFF_HZ = 19800.0;
+static int32_t rs_kernel[RS_PHASES + 1][RS_TAPS];
+static int32_t rs_hist[RS_HIST * 2];      /* the last RS_HIST input samples (L,R) */
+static int64_t rs_pos = RS_POS0;          /* read position at the next output sample, 0 = first history sample */
+static int64_t rs_step;                   /* input samples per output sample */
+
+/* Live playback only (sound_set_output_ratio): the window's frame rate differs from the game's (60 Hz mode) and
+   the queue is steered against clock drift, so the output gets ratio x the nominal samples per frame. The YM
+   read step is divided by the ratio; CD-DA (44.1 kHz) gets its own resampler, so both stay at the game's speed
+   in one band-limited step. Headless runs never set a ratio and stay bit-exact. */
+static bool rs_live;
+static double rs_ratio = 1.0, out_acc_live;
+static int32_t cd_kernel[RS_PHASES + 1][RS_TAPS];
+static int32_t cd_hist[RS_HIST * 2];
+static int64_t cd_pos = RS_POS0;
+
+/* step 1: decimation by 9 of the 503 kHz chip output (coefficients Q18) */
+static constexpr int D1_FACTOR = 9, D1_TAPS = 241, D1_RING = 256;
+static constexpr double D1_CUTOFF_HZ = 27000.0;
+static int32_t d1_kernel[D1_TAPS];
+static int32_t d1_ring[D1_RING * 2];      /* the last chip samples (L,R) */
+static uint32_t d1_w;                     /* samples written so far (ring index = d1_w % D1_RING) */
+static int d1_phase;                      /* chip samples since the last decimated one */
+
+static void rs_reset(void)
+{
+    std::memset(d1_ring, 0, sizeof d1_ring); d1_w = 0; d1_phase = 0;
+    std::memset(rs_hist, 0, sizeof rs_hist); rs_pos = RS_POS0;
+    std::memset(cd_hist, 0, sizeof cd_hist); cd_pos = RS_POS0; out_acc_live = 0;
+}
+
+/* One output sample from history + this frame's input (in(c, ch), c < RS_HIST: history), position pos. */
+template <class In>
+static inline void rs_sample(const int32_t (*kernel)[RS_TAPS], int64_t pos, size_t in_n, In in, int32_t *l, int32_t *r)
+{
+    int64_t k = pos >> 32;
+    int phase = (int)(((pos & (RS_ONE - 1)) * RS_PHASES + RS_ONE / 2) >> 32);
+    /* stay inside the samples at hand (only if the rates drift apart, see RS_SLACK) */
+    if (k < RS_HALF - 1) k = RS_HALF - 1;
+    if (k > (int64_t)(RS_HIST + in_n) - RS_HALF - 1) k = (int64_t)(RS_HIST + in_n) - RS_HALF - 1;
+    const int32_t *h = kernel[phase];
+    int64_t al = 0, ar = 0;
+    size_t c0 = (size_t)(k - RS_HALF + 1);
+    for (int j = 0; j < RS_TAPS; j++) { al += (int64_t)h[j] * in(c0 + j, 0); ar += (int64_t)h[j] * in(c0 + j, 1); }
+    *l = (int32_t)((al + 16384) >> 15); *r = (int32_t)((ar + 16384) >> 15);
+}
+
+/* After a frame: keep the last RS_HIST input samples and move the position by the samples consumed. */
+template <class In>
+static void rs_advance(int32_t *hist, int64_t *pos, size_t in_n, In in)
+{
+    int32_t h[RS_HIST * 2];
+    size_t total = RS_HIST + in_n;
+    for (size_t c = total - RS_HIST, j = 0; c < total; c++, j++) { h[j * 2] = in(c, 0); h[j * 2 + 1] = in(c, 1); }
+    std::memcpy(hist, h, sizeof h);
+    *pos -= (int64_t)in_n << 32;
+    /* back to the nominal position if the two rates ever drift apart by more than the slack */
+    if (*pos < RS_POS0 - ((int64_t)RS_SLACK << 32) / 2 || *pos > RS_POS0 + ((int64_t)RS_SLACK << 32) / 2) *pos = RS_POS0;
+}
+
+extern "C" void sound_set_output_ratio(double ratio) { rs_live = true; rs_ratio = ratio; }
+
+static double rs_sin(double x)            /* Taylor series after reduction to [-pi, pi]: deterministic */
+{
+    const double pi = 3.14159265358979323846;
+    while (x > pi) x -= 2 * pi;
+    while (x < -pi) x += 2 * pi;
+    double term = x, sum = x;
+    for (int n = 1; n < 30; n++) { term *= -x * x / ((2 * n) * (2 * n + 1)); sum += term; }
+    return sum;
+}
+
+static void d1_init(double in_rate)
+{
+    const double pi = 3.14159265358979323846, fc = D1_CUTOFF_HZ / in_rate;
+    double h[D1_TAPS], sum = 0;
+    for (int j = 0; j < D1_TAPS; j++) {
+        double t = j - (D1_TAPS - 1) / 2.0;
+        double sinc = t == 0 ? 2 * fc : rs_sin(2 * pi * fc * t) / (pi * t);
+        double w = 0.42 - 0.5 * rs_sin(2 * pi * j / (D1_TAPS - 1) + pi / 2) + 0.08 * rs_sin(4 * pi * j / (D1_TAPS - 1) + pi / 2);
+        h[j] = sinc * w;
+        sum += h[j];
+    }
+    int32_t total = 0;
+    for (int j = 0; j < D1_TAPS; j++) {
+        double v = h[j] / sum * 262144.0;
+        d1_kernel[j] = (int32_t)(v < 0 ? v - 0.5 : v + 0.5);
+        total += d1_kernel[j];
+    }
+    d1_kernel[(D1_TAPS - 1) / 2] += 262144 - total;      /* unity gain */
+}
+
+/* one chip sample into step 1; every D1_FACTOR-th sample gives a 55.9 kHz sample for step 2 */
+static inline void d1_push(int32_t l, int32_t r)
+{
+    uint32_t i = d1_w++ % D1_RING;
+    d1_ring[i * 2] = l; d1_ring[i * 2 + 1] = r;
+    if (++d1_phase < D1_FACTOR) return;
+    d1_phase = 0;
+    int64_t al = 0, ar = 0;
+    for (int j = 0; j < D1_TAPS; j++) {
+        uint32_t k = (d1_w - 1 - (uint32_t)j) % D1_RING;
+        al += (int64_t)d1_kernel[j] * d1_ring[k * 2]; ar += (int64_t)d1_kernel[j] * d1_ring[k * 2 + 1];
+    }
+    ym_buf.push_back((int32_t)((al + (1 << 17)) >> 18));
+    ym_buf.push_back((int32_t)((ar + (1 << 17)) >> 18));
+}
+
+static void rs_init(int32_t (*kernel)[RS_TAPS], double in_rate)
+{
+    const double pi = 3.14159265358979323846, fc = RS_CUTOFF_HZ / in_rate;
+    for (int p = 0; p <= RS_PHASES; p++) {
+        double h[RS_TAPS], sum = 0;
+        double frac = (double)p / RS_PHASES;
+        for (int j = 0; j < RS_TAPS; j++) {
+            double t = (j - RS_HALF + 1) - frac;           /* input sample position relative to the output */
+            double a = 2 * pi * fc * t;
+            double sinc = t == 0 ? 2 * fc : rs_sin(a) / (pi * t);
+            double w = (t <= -RS_HALF || t >= RS_HALF) ? 0
+                     : 0.42 + 0.5 * rs_sin(pi * t / RS_HALF + pi / 2) + 0.08 * rs_sin(2 * pi * t / RS_HALF + pi / 2);
+            h[j] = sinc * w;
+            sum += h[j];
+        }
+        int32_t total = 0, peak = 0;
+        for (int j = 0; j < RS_TAPS; j++) {
+            double v = h[j] / sum * 32768.0;
+            kernel[p][j] = (int32_t)(v < 0 ? v - 0.5 : v + 0.5);
+            total += kernel[p][j];
+            if (kernel[p][j] > kernel[p][peak]) peak = j;
+        }
+        kernel[p][peak] += 32768 - total;              /* unity gain for every phase */
+    }
+}
+
 extern "C" void sound_init(void)
 {
     ym = new ymfm::ym2610(ymif);
     ym->reset();
     ym_rate = ym->sample_rate((uint32_t)YM_CLOCK);
-    /* cycles per sample as an integer (YM2610: 144): samples per line are thus exact and independent of the
-       master clock, as on the hardware (512 YM cycles per raster line). */
+    /* cycles per sample as an integer (ymfm at maximum fidelity: 16, 32 samples per raster line of 512 YM
+       cycles): samples per line are thus exact and independent of the master clock, as on the hardware */
     ym_div = (int)(YM_CLOCK / ym_rate + 0.5);
     out_ring.assign(OUT_RATE, 0);
+    const double chip_rate = (double)YM_CLOCK / ym_div, mid_rate = chip_rate / D1_FACTOR;
+    d1_init(chip_rate);
+    rs_init(rs_kernel, mid_rate);
+    rs_init(cd_kernel, (double)OUT_RATE);
+    rs_step = (int64_t)(mid_rate / OUT_RATE * (double)RS_ONE + 0.5);
+    rs_reset();
     pins = z80_init(&z80);
 #ifdef NGL_Z80_AOT_SOURCE
 #ifndef NGL_AOT_ONLY_Z80
@@ -666,7 +829,12 @@ static uint8_t io_read(uint8_t port, uint16_t addr)
 static void io_write(uint8_t port, uint8_t v)
 {
     switch (port) {
-    case 0x04: case 0x05: case 0x06: case 0x07: ym->write(port & 3, v); snd_stat_ymw++; break;
+    case 0x04: case 0x05: case 0x06: case 0x07: {
+        static bool ymlog_tried;
+        if (!ymlog_tried) { ymlog_tried = true; ymlog_open(); }   /* at the first write: the ROMs are loaded */
+        if (ymlog_wr) std::fprintf(ymlog_wr, "%llu %d %02x\n", (unsigned long long)ym_clocks, port & 3, v);
+        ym->write(port & 3, v); snd_stat_ymw++; break;
+    }
     case 0x0C: ng->sound_reply = v; break;
     case 0x00: ng->sound_cmd = 0; break;   /* clears the command latch */
     }
@@ -692,18 +860,36 @@ static inline void ym_timers(int clocks)
     }
 }
 
+/* diagnostics: NGL_YMLOG=prefix records every YM2610 write with its YM clock (prefix.wr: "clock port value"),
+   the chip's outputs per sample (prefix.out: int32 FM+ADPCM left, right, SSG) and the ADPCM data (prefix.va,
+   prefix.vb), for a comparison with the jt10 of the MiSTer core (tools/jt10_sim) */
+static void ymlog_open(void)
+{
+    const char *e = std::getenv("NGL_YMLOG");
+    if (!e) return;
+    std::string p = e;
+    ymlog_wr = std::fopen((p + ".wr").c_str(), "w");
+    ymlog_out = std::fopen((p + ".out").c_str(), "wb");
+    auto dump = [&](const char *ext, const uint8_t *d, size_t n) {
+        if (FILE *f = std::fopen((p + ext).c_str(), "wb")) { std::fwrite(d, 1, n, f); std::fclose(f); } };
+    if (ng->sys == SYS_AES) { dump(".va", ng->vroma, ng->vroma_size); dump(".vb", ng->vromb, ng->vromb_size); }
+    else { dump(".va", ng->pcm, sizeof ng->pcm); dump(".vb", ng->pcm, sizeof ng->pcm); }
+}
+
 /* two YM clocks (one Z80 cycle): timers, and a sample whenever one is complete, so register writes and the
    timer B prescaler phase (ymfm counts it in samples) come at the right clock */
 static inline void ym_clock2(void)
 {
+    ym_clocks += 2;
     ym_timers(2);
     ym_acc += 2;
     if (ym_acc >= ym_div) {
         ym_acc -= ym_div;
         ymfm::ym2610::output_data o;
         ym->generate(&o, 1);
-        ym_buf.push_back(o.data[0] + o.data[2] / 2);
-        ym_buf.push_back(o.data[1] + o.data[2] / 2);
+        if (ymlog_out) { int32_t v[3] = { o.data[0], o.data[1], o.data[2] }; std::fwrite(v, 4, 3, ymlog_out); }
+        /* FM and ADPCM plus the SSG, which ymfm delivers at the core's scale (jt12_top.v: snd = fm + psg << 5) */
+        d1_push(o.data[0] + o.data[2], o.data[1] + o.data[2]);
     }
 }
 
@@ -929,26 +1115,42 @@ static inline int16_t clamp16(int32_t v) { return (int16_t)(v < -32768 ? -32768 
 /* At the end of the frame: resample the YM buffer to 44.1 kHz and mix with CD-DA. */
 extern "C" void sound_end_frame(void)
 {
-    out_acc += (double)OUT_RATE * LINES_PER_FRAME * Z80_CYC_PER_LINE / Z80_CLOCK;
-    int n = (int)out_acc;
-    out_acc -= n;
+    const double per_frame = (double)OUT_RATE * LINES_PER_FRAME * Z80_CYC_PER_LINE / Z80_CLOCK;
+    out_acc += per_frame;
+    int n_cd = (int)out_acc;                 /* nominal samples: CD-DA input and the output of headless runs */
+    out_acc -= n_cd;
+    int n = n_cd;
+    int64_t step = rs_step;
+    if (rs_live) {
+        out_acc_live += per_frame * rs_ratio;
+        n = (int)out_acc_live;
+        out_acc_live -= n;
+        step = (int64_t)((double)rs_step / rs_ratio + 0.5);
+    }
+    static int32_t cd_frame[4096 * 2];
+    if (n_cd > 4096) n_cd = 4096;
+    for (int i = 0; i < n_cd; i++) cdda_next(&cd_frame[i * 2], &cd_frame[i * 2 + 1]);
     size_t in_n = ym_buf.size() / 2;
+    /* input index c: below RS_HIST the history, then this frame's samples */
+    auto ym_in = [&](size_t c, int ch) { return c < RS_HIST ? rs_hist[c * 2 + ch] : ym_buf[(c - RS_HIST) * 2 + ch]; };
+    auto cd_in = [&](size_t c, int ch) { return c < RS_HIST ? cd_hist[c * 2 + ch] : cd_frame[(c - RS_HIST) * 2 + ch]; };
+    const int64_t cd_step = rs_live ? (int64_t)((double)RS_ONE / rs_ratio + 0.5) : RS_ONE;
     for (int i = 0; i < n; i++) {
-        int32_t yl = 0, yr = 0;
-        if (in_n) {
-            double pos = (double)i * in_n / n;
-            size_t k = (size_t)pos;
-            if (k >= in_n) k = in_n - 1;
-            yl = ym_buf[k * 2]; yr = ym_buf[k * 2 + 1];
-        }
-        int32_t cl, cr;
-        cdda_next(&cl, &cr);
+        int32_t yl = 0, yr = 0, cl, cr;
+        if (in_n) { rs_sample(rs_kernel, rs_pos, in_n, ym_in, &yl, &yr); rs_pos += step; }
+        if (rs_live) { rs_sample(cd_kernel, cd_pos, (size_t)n_cd, cd_in, &cl, &cr); cd_pos += cd_step; }
+        else if (i < n_cd) { cl = cd_frame[i * 2]; cr = cd_frame[i * 2 + 1]; }
+        else cl = cr = 0;
         size_t next = (ring_w + 2) % out_ring.size();
         if (next == ring_r) break; /* buffer full */
-        out_ring[ring_w] = clamp16(yl + (cl * 3) / 4);
-        out_ring[ring_w + 1] = clamp16(yr + (cr * 3) / 4);
+        /* as the MiSTer core: the YM2610 and the CD audio added 1:1 and halved (neogeo.sv: AUDIO_L =
+           (snd_left + CD_AUDIO_L) [16:1]); a cartridge system has no CD audio */
+        out_ring[ring_w] = clamp16((yl + cl) >> 1);
+        out_ring[ring_w + 1] = clamp16((yr + cr) >> 1);
         ring_w = next;
     }
+    if (in_n) rs_advance(rs_hist, &rs_pos, in_n, ym_in);
+    if (rs_live && n_cd) rs_advance(cd_hist, &cd_pos, (size_t)n_cd, cd_in);
     ym_buf.clear();
 }
 
@@ -994,6 +1196,36 @@ extern "C" void sound_state_tail(ngstate_t *s)
     ST_IO(s, nmi_enabled);
 }
 
+extern "C" void sound_cdda_flush(void) { cd_avail = cd_idx = 0; }
+
+/* Optional tagged record (0.20): the resampler's state (decimation ring and phase, input history and read
+   position), so audio after a load matches an uninterrupted run. Older states lack it and start silent.
+   RSMP was written by 0.20 development builds before the decimation step and is still read. */
+extern "C" void sound_resampler_state(ngstate_t *s)
+{
+    constexpr uint32_t tag_v1 = 0x504D5352, tag_v2 = 0x324D5352;   /* RSMP, RSM2 */
+    uint32_t tag = tag_v2;
+    if (!st_saving(s)) {
+        tag = st_peek_tag(s);
+        if (tag != tag_v1 && tag != tag_v2) return;
+    }
+    ST_IO(s, tag);
+    ST_IO(s, rs_hist);
+    ST_IO(s, rs_pos);
+    if (tag == tag_v2) {
+        ST_IO(s, d1_ring);
+        ST_IO(s, d1_w);
+        ST_IO(s, d1_phase);
+    }
+    if (st_fast(s)) {   /* in-memory states (rollback, run-ahead, rewind): the live CD-DA resampler as well */
+        ST_IO(s, cd_hist);
+        ST_IO(s, cd_pos);
+        ST_IO(s, out_acc_live);
+    }
+    if (rs_pos < RS_POS0 - ((int64_t)RS_SLACK << 32) || rs_pos > RS_POS0 + ((int64_t)RS_SLACK << 32) ||
+        d1_phase < 0 || d1_phase >= D1_FACTOR) st_fail(s);
+}
+
 /* Optional origin for a snapshot taken after an instruction changed PC. */
 extern "C" void sound_z80_aot_state(ngstate_t *s)
 {
@@ -1009,7 +1241,7 @@ extern "C" void sound_z80_aot_state(ngstate_t *s)
 #else
         return;
 #endif
-    } else if (!st_more(s)) {
+    } else if (!st_more(s) || st_peek_tag(s) != record_tag) {
 #ifdef NGL_Z80_AOT_SOURCE
         /* Legacy snapshots lack the origin record. JR and DJNZ leave the
            displacement address on the bus until the next fetch, including
@@ -1075,6 +1307,7 @@ extern "C" void sound_state(ngstate_t *s)
         ymfm::ymfm_saved_state ys(ybuf, false);
         ym->save_restore(ys);
         ym_buf.clear();
+        rs_reset();               /* restored by sound_resampler_state when the state has it */
         ring_r = ring_w;
     }
 }

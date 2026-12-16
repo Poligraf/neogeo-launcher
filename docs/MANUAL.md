@@ -6,8 +6,11 @@ For installation and system requirements, see the [README](../README.md#installa
 - [The library](#the-library)
 - [Main menu and settings](#main-menu-and-settings)
 - [Game options and game settings](#game-options-and-game-settings)
+- [Run-ahead and rewind](#run-ahead-and-rewind)
+- [Playing online](#playing-online)
 - [Playing](#playing)
 - [The in-game menu](#the-in-game-menu)
+- [Your own shader presets](#your-own-shader-presets)
 - [Home mode (AES) and arcade mode (MVS)](#home-mode-aes-and-arcade-mode-mvs)
 - [Command line](#command-line)
 - [Steam and other frontends](#steam-and-other-frontends)
@@ -58,8 +61,8 @@ linker message if the build failed.
 
 ## Main menu and settings
 
-- Use *Translate all games* to queue games without a current native library. They build one at a time. A build in
-  progress can finish in the background after you quit the launcher.
+- Use *Translate all games* to queue games without a current native library. They build one at a time. When you quit
+  during a build, the launcher asks whether to cancel it or let it finish in the background.
 - Use *Rescan folders* after adding or removing ROM files outside the launcher.
 - Under *Updates*, choose *Check for updates*, then *Install and restart*. This works with the Linux
   AppImage and portable Windows package. *Auto-check for updates* checks GitHub when the launcher starts
@@ -73,10 +76,12 @@ linker message if the build failed.
 
 | Entry | What it changes |
 |---|---|
-| Add folder | Add folders with CD images (`.chd`, `.cue` with BIN, ISO, MP3 or WAV files, `.iso`, or one of these in a `.zip`), MAME or FBNeo cartridge sets (`.zip`), or `.neo` files. The browser starts beside the launcher EXE or AppImage. On Windows, use *Drives* to switch drives. Select an existing folder to remove it from the list. |
+| Add folder | Add folders with CD images (`.chd`, `.cue` with BIN, ISO, MP3 or WAV files, `.iso`, or one of these in a `.zip`), MAME or FBNeo cartridge sets (`.zip` or `.7z`), or `.neo` files. The browser starts beside the launcher EXE or AppImage. On Windows, use *Drives* to switch drives. Select an existing folder to remove it from the list. |
 | Default region | Japan, USA or Europe. This can affect language, text and censorship. |
 | Cartridge system / Free play (arcade) | See [Home and arcade mode](#home-mode-aes-and-arcade-mode-mvs). |
 | Auto-load last save state | Off by default. When on, starts each game from its newest usable save state. *Restart game* starts from the beginning. |
+| Run-ahead | Off, 1 or 2 frames. See [Run-ahead and rewind](#run-ahead-and-rewind). |
+| Rewind | Off by default. See [Run-ahead and rewind](#run-ahead-and-rewind). |
 | Window scale | Game window size, 1× to 8×. |
 | Picture width | The default [picture width](#display). |
 | Start fullscreen | Applies to the library and games. |
@@ -105,6 +110,60 @@ one. *Remove from queue* and *Cancel translation* appear when applicable.
 *Reset to defaults* restores these settings. In-game **Game Settings** also has region, CPU speed and
 soft DIPs. A CPU speed change takes effect immediately. Use *Apply and restart* for region and soft DIP changes.
 
+## Run-ahead and rewind
+
+**Run-ahead** lets the game react to your input 1 or 2 frames earlier than on the original hardware. Many
+games only show the result of a button press a few frames later. After every frame the launcher runs the next
+1 or 2 frames ahead, shows the last of them and then goes back. The game itself runs exactly as without
+run-ahead, picture and sound included, only the picture is earlier. This needs more CPU time: about 2 ms
+per frame for 1 frame, about 3.5 ms for 2. If a game shows something a frame too early (a flicker on a
+sudden change), choose fewer frames.
+
+**Rewind** keeps the last minutes of play. Hold **R** or the right stick button (**R3**) to go back frame by
+frame, then let go to play on from there. The sound is off while rewinding. Rewind uses about 20 MB of memory per
+minute and keeps up to about 9 minutes. Loading a save state starts it over. Run-ahead, rewind, save states and
+fast forward are off in online play.
+
+## Playing online
+
+Online play is experimental and has not been tested widely yet. If something goes wrong, please
+[open an issue](https://github.com/vornoff/neogeo-launcher/issues) and say how you connected (address or code), how many players took part and
+which message the launcher or the game window showed.
+
+*Play Online* in *Game Options* plays a game with others over the network: against each other or together,
+with rollback so that the game reacts to your own input at once. Kizuna Encounter's four-player board allows
+up to four players.
+
+1. One player chooses *Host* and *Host game*. The page shows this computer's address in the local network.
+2. The others choose *Join*, type the host's address under *Host address* (or use *Paste address*) and choose
+   *Join game*. Add `:port` when the host does not use port 7000.
+3. When everyone has joined, the game starts on every computer. You play with your player 1 controls.
+
+| Setting | What it does |
+|---|---|
+| Connect by | *Address* (home network or forwarded port) or *Code* (two players over the internet). |
+| Port | UDP port of this computer, 7000 by default. |
+| Input delay | Frames your input waits before it counts, 2 by default. More delay means fewer corrections on long distances. |
+
+Everyone plays with the host's game settings (system, region, CPU speed, soft DIPs, free play). Every side
+must use the same launcher version and the same game. Online games start without a memory card or arcade
+backup data, and save states, restart and fast forward are off. The bottom left of the window shows your
+player number, the ping and the length of the last correction. The in-game menu does not pause the game.
+
+Over the internet two players can connect by code, without changing anything in the router: set
+*Connect by* to *Code*.
+
+1. The host chooses *Host game*. After a moment the code is copied to the clipboard; send it to the other
+   player, for example in a chat.
+2. The other player copies that code, chooses *Join with copied code*, and sends the answer code (also copied
+   automatically) back.
+3. The host copies the answer code and chooses *Paste answer code*. The game starts on both computers.
+
+To find this computer's public address the launcher asks a STUN server (`stun.cloudflare.com`, setting
+`net_stun` in `launcher.ini`); no game data goes there. If both routers block such connections, the code
+does not connect: then the host forwards UDP port 7000 (or the chosen port) in the router and the others
+join with *Connect by Address* and the host's public address. Three or four players use *Address*.
+
 ## Playing
 
 ### Controls
@@ -118,9 +177,14 @@ soft DIPs. A CPU speed change takes effect immediately. Use *Apply and restart* 
 | Coin (MVS) | 5 | 6 | Select |
 | A+B / C+D | | | RB / LB |
 
-Gamepads are assigned in connection order. To change a binding, open *Settings → Controls*, choose a player,
+Gamepads are assigned in connection order. To give a player a particular gamepad, open *Settings → Controls*,
+choose the player, select *Controller*, press **A** and then any button on that gamepad. **Y** on that row
+returns to connection order. A player whose gamepad is not connected uses the next free one. To change a binding, open *Settings → Controls*, choose a player,
 select a keyboard or gamepad row, press **A**, then press the new key or button. You can bind A+B, C+D, B+C,
 A+B+C or A+B+C+D to one key or button. The reset options restore the defaults for one player or all players.
+
+*Menu button* on the *Controls* page chooses which gamepad buttons open the in-game menu: *Select+Start or
+Home* (default), *Select+Start*, *Home* or *L3+R3*. Esc and F1 always work.
 
 To set a layout for one game, use *Game Options → Controls* in the library or *Controls → This game* in the
 in-game menu. The first edit copies the global bindings. Changes take effect immediately. *Use global controls*
@@ -130,12 +194,13 @@ removes the override.
 
 | Input | Action |
 |---|---|
-| Esc, F1, or gamepad Select + Start | Open or close the in-game menu. Guide/Home works if it is unassigned. |
+| Esc, F1, or the gamepad *Menu button* | Open or close the in-game menu. Guide/Home works if it is unassigned. |
 | F5 / F8 | Save / load the current state slot. |
 | F6 / F7 | Choose the previous / next state slot. |
 | Tab (hold) | Fast forward. |
 | F11 | Toggle fullscreen for this session. |
-| F12 | Save `neogeo-launcher_screenshot.ppm` in the current folder. |
+| F12 | Save a screenshot (PNG, see [Files and folders](#files-and-folders)). The in-game menu has *Screenshot* too. |
+| R or right stick button (hold) | Rewind, when *Rewind* is on and no player uses that key or button. |
 
 ## The in-game menu
 
@@ -143,7 +208,10 @@ removes the override.
 to see the slot list with save times. *Volume* adjusts audio from 0% to 100%. *Controls* opens the global
 or per-game bindings, and *Game Settings* has region, CPU speed and soft DIPs.
 
-Older save states made while playing in interpreter mode require the earlier launcher to load.
+Older save states made while playing in interpreter mode require the earlier launcher to load. Save states
+of the World Heroes games made before 0.20 cannot be loaded.
+
+*Run-ahead* and *Rewind* are the same settings as in the library. *Screenshot* saves the game picture.
 
 *Resume* closes the menu. *Restart game* starts the game over. *Quit to library* ends the current game,
 or closes the window if started directly from Steam or the command line. *Quit launcher* also closes the library.
@@ -163,6 +231,16 @@ or closes the window if started directly from Steam or the command line. *Quit l
 | Fullscreen mode | Shared by the library and games. Exclusive uses the current display's desktop resolution and refresh rate. On Wayland or if exclusive mode fails, the launcher uses Borderless. F11 uses the selected mode. |
 | Frame rate | *Original (VRR)* runs at 59.60 Hz, or 59.19 Hz in arcade mode. *60 Hz (vsync)* prevents tearing and runs the game slightly faster. *Auto* uses the original rate on displays of 100 Hz and above, and 60 Hz otherwise. |
 | Text size | Small, Medium or Large for the library and in-game menus. |
+
+### Your own shader presets
+
+crt-guest-advanced, crt-royale, crt-aperture and other presets are included. *My presets folder* in the
+library settings adds a folder of RetroArch slang presets (`.slangp`); in a game they appear under
+*Display → Preset → My presets*. A preset needs the files it refers to (shader passes, includes, lookup
+textures) at the relative paths written in it, so the simplest choice is a complete RetroArch `shaders_slang`
+folder, for example a copy of [libretro/slang-shaders](https://github.com/libretro/slang-shaders). Presets you
+use with RetroArch's Vulkan driver work as they are. Large presets can take a moment to load. A preset that
+cannot be loaded shows *Shader error* with the reason.
 
 ## Home mode (AES) and arcade mode (MVS)
 
@@ -188,7 +266,7 @@ and 4 can also have keyboard bindings. Settings and save states are separate for
 The launcher has built-in system functions. It reads picture and lookup-table data from a BIOS file
 when one is available. BIOS code never runs.
 
-For cartridges, the launcher checks the game's ZIP, then `neogeo.zip` and `aes.zip` beside the game,
+For cartridges, the launcher checks the game's archive, then `neogeo.zip` and `aes.zip` (or `.7z`) beside the game,
 then loose files in that folder or up to two levels above. Accepted files are checked by checksum.
 
 | File | Data |
@@ -233,11 +311,14 @@ override settings for that run.
 | `--save-dir <folder>` | Choose the memory card and arcade backup folder. |
 | `--print-dips` | List the game's soft DIP switches and exit. |
 | `--export-neo <file>` | Export a cartridge set as a Geolith/NeoSD `.neo` file and exit. |
+| `--net-host PORT PLAYERS` | Host an online game on this UDP port and wait for the other players. |
+| `--net-join HOST[:PORT] PORT` | Join an online game; the second port is this computer's own. |
+| `--net-delay N` | Online input delay in frames (default 2). |
 
 ### Examples
 
 ```text
-./NeoGeoLauncher-0.18-x86_64.AppImage ~/roms/neogeo/mslug.zip --fullscreen
+./NeoGeoLauncher-0.20-x86_64.AppImage ~/roms/neogeo/mslug.zip --fullscreen
 neogeo-launcher ~/roms/neogeo/kof98.zip --mvs --free-play 0
 neogeo-launcher.exe "D:\ROMs\Neo Geo CD\Metal Slug.chd" --region us
 ```
@@ -261,12 +342,12 @@ Playnite, LaunchBox, ES-DE and Lutris can also start the launcher with a game pa
 | What | Linux | Windows (inside the launcher folder) |
 |---|---|---|
 | Settings (`launcher.ini`, per-game `games/<set>.ini`) | `~/.config/neogeo-launcher` | `user\config\neogeo-launcher` |
-| Save states, memory cards, arcade backup data (`mvs/`) | `~/.local/share/neogeo-launcher` | `user\data\neogeo-launcher` |
+| Save states, memory cards, arcade backup data (`mvs/`), `screenshots/` | `~/.local/share/neogeo-launcher` | `user\data\neogeo-launcher` |
 | Translations and `launcher.log` | `~/.cache/neogeo-launcher` | `user\cache\neogeo-launcher` |
 
 Deleting the cache removes translations and logs. Settings and saves live in separate folders.
 
 For a **portable AppImage**, create folders beside it with the same filename plus `.home` and `.config`,
 or run it once with `--appimage-portable-home` and once with `--appimage-portable-config`. Settings go in
-`.config`. Saves and translations go under `.home` unless your environment sets `XDG_DATA_HOME` or
-`XDG_CACHE_HOME` to another path.
+`.config`. Saves and translations go under `.home`, also when your environment sets `XDG_DATA_HOME` or
+`XDG_CACHE_HOME`.

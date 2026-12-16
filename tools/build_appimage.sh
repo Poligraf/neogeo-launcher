@@ -56,6 +56,10 @@ notice chips-LICENSE "$ROOT/third_party/chips/LICENSE"
 notice ymfm-LICENSE "$ROOT/third_party/ymfm/LICENSE"
 notice libchdr-LICENSE.txt "$ROOT/third_party/libchdr/LICENSE.txt"
 notice imgui-LICENSE.txt "$ROOT/third_party/imgui/LICENSE.txt"
+notice lzma-sdk.txt "$ROOT/third_party/lzma/lzma-sdk.txt"
+notice gekkonet-LICENSE "$ROOT/third_party/gekkonet/LICENSE"
+notice zpp_bits-LICENSE "$ROOT/third_party/gekkonet/thirdparty/zpp/LICENSE"
+notice libjuice-LICENSE "$ROOT/third_party/libjuice/LICENSE"
 notice dr_mp3-LICENSE "$ROOT/third_party/dr_libs/LICENSE"
 notice librashader-LICENSE.md "$ROOT"/build/deps/librashader-librashader-v*/LICENSE.md
 for f in "$ROOT"/third_party/libchdr/deps/*/LICENSE*; do [ -f "$f" ] && cp "$f" "$DOC/libchdr-$(basename "$(dirname "$f")")-$(basename "$f")"; done

@@ -204,6 +204,18 @@ Settings load_settings()
         else if (k == "smooth") s.smooth = i != 0;
         else if (k == "volume") s.volume = std::clamp(i, 0, 100);
         else if (k == "frame_rate") s.frame_rate = std::clamp(i, 0, 2);
+        else if (k == "net_port") s.net_port = std::clamp(i, 1024, 65535);
+        else if (k == "net_host") s.net_host = v;
+        else if (k == "net_delay") s.net_delay = std::clamp(i, 0, 8);
+        else if (k == "net_code") s.net_code = i != 0;
+        else if (k == "menu_combo") s.menu_combo = std::clamp(i, 0, 3);
+        else if (k == "run_ahead") s.run_ahead = std::clamp(i, 0, 2);
+        else if (k == "rewind") s.rewind = i != 0;
+        else if (k.size() > 3 && k[0] == 'p' && k[1] >= '1' && k[1] < '1' + NGI_PLAYERS && k.compare(2, std::string::npos, ".pad_id") == 0)
+            s.pad_id[k[1] - '1'] = v;
+        else if (k.size() > 3 && k[0] == 'p' && k[1] >= '1' && k[1] < '1' + NGI_PLAYERS && k.compare(2, std::string::npos, ".pad_label") == 0)
+            s.pad_label[k[1] - '1'] = v;
+        else if (k == "net_stun") s.net_stun = v;
         else if (k == "shader_dir") s.shader_dir = v;
         else if (k == "shader_on") s.shader_on = i != 0;
         else if (k == "shader") s.shader = v;
@@ -230,8 +242,13 @@ void save_settings(const Settings &s)
     t += "fullscreen_integer_scale=" + std::to_string(s.fullscreen_integer_scale) + "\n";
     t += "picture_width=" + std::to_string(s.picture_width) + "\n";
     t += "frame_rate=" + std::to_string(s.frame_rate) + "\n";
+    t += "net_port=" + std::to_string(s.net_port) + "\nnet_host=" + s.net_host + "\nnet_delay=" + std::to_string(s.net_delay) + "\nnet_code=" + std::to_string(s.net_code ? 1 : 0) + "\nnet_stun=" + s.net_stun + "\n";
     t += "mvs=" + std::to_string(s.mvs ? 1 : 0) + "\nfree_play=" + std::to_string(s.free_play ? 1 : 0) + "\n";
     t += fmt_input(s.input);
+    for (int p = 0; p < NGI_PLAYERS; p++)
+        if (!s.pad_id[p].empty())
+            t += "p" + std::to_string(p + 1) + ".pad_id=" + s.pad_id[p] + "\np" + std::to_string(p + 1) + ".pad_label=" + s.pad_label[p] + "\n";
+    t += "menu_combo=" + std::to_string(s.menu_combo) + "\nrun_ahead=" + std::to_string(s.run_ahead) + "\nrewind=" + std::to_string(s.rewind ? 1 : 0) + "\n";
     t += "shader_dir=" + s.shader_dir + "\nshader=" + s.shader + "\n";
     t += fmt_params(s.shader_params);
     write_atomic(config_dir() + "/launcher.ini", t);
