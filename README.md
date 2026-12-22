@@ -8,7 +8,16 @@ the CD drive and the timing. The BIOS is replaced by the launcher's own code.
 You bring your own cartridge sets and disc images. No game data or BIOS files are included, and everything
 the launcher builds stays on your computer.
 
-![Library](docs/screenshots/library.png)
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/library.png" alt="Library" /></td>
+    <td width="50%"><img src="docs/screenshots/game-options.png" alt="Game options" /></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/game-settings.png" alt="Game settings" /></td>
+    <td width="50%"><img src="docs/screenshots/settings.png" alt="Settings" /></td>
+  </tr>
+</table>
 
 [Download](../../releases/latest) · [Manual](docs/MANUAL.md) · [Changelog](CHANGELOG.md)
 
@@ -66,8 +75,12 @@ If you want to support the project, you can buy me a döner:
 
 All earlier changes are in the [changelog](CHANGELOG.md).
 
-![In-game menu](docs/screenshots/ingame-menu.png)
-![Display settings](docs/screenshots/display-menu.png)
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/ingame-menu.png" alt="In-game menu" /></td>
+    <td width="50%"><img src="docs/screenshots/display-menu.png" alt="Display settings" /></td>
+  </tr>
+</table>
 
 ### How a game becomes native
 
