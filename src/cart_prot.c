@@ -117,7 +117,15 @@ static void cmc50_m1_decrypt(void)
 /* ---------- SMA (prot_sma.cpp) ---------------------------------------------------------------- */
 enum { SMA_NONE, SMA_KOF99, SMA_GAROU, SMA_MSLUG3, SMA_KOF2000 };
 static int sma;
-static uint16_t sma_rng;
+/* Random generator: a 16-bit shift register that steps at every read bus cycle of the 68000 in the port zone
+   $200000-$2FFFFF, its own two addresses or not, instruction fetches included (MiSTer rtl/io/neo_sma.sv: every
+   falling nPORTOE; $2345 at the first read after a reset, watchdog resets too). Reading one of its addresses gives
+   the value after the steps of all earlier reads (MAME steps it only at those two reads). The reads are counted in
+   ngl_port_reads (bus68k.c, bus.h, Musashi); the register follows lazily through a table of its one cycle
+   (period 65535: every non-zero value). */
+static uint16_t sma_rng;          /* the value after ngl_port_reads == sma_synced reads */
+static uint64_t sma_synced;
+static uint16_t sma_seq[65535], sma_pos[65536];
 
 /* words of the P-ROM (stored big-endian) */
 static inline uint16_t pw(uint32_t i) { return rd16(ng->prom + 2 * i); }
@@ -195,13 +203,28 @@ static uint32_t sma_bank_base(uint16_t sel)
     return 0x100000;
 }
 
-static uint16_t sma_random(void)
+static void sma_tables(void)
 {
-    uint16_t old = sma_rng;
-    uint16_t nb = ((sma_rng >> 2) ^ (sma_rng >> 3) ^ (sma_rng >> 5) ^ (sma_rng >> 6) ^ (sma_rng >> 7) ^
-                   (sma_rng >> 11) ^ (sma_rng >> 12) ^ (sma_rng >> 15)) & 1;
-    sma_rng = (uint16_t)((sma_rng << 1) | nb);
-    return old;
+    uint16_t r = 0x2345;
+    for (uint32_t i = 0; i < 65535; i++) {
+        sma_seq[i] = r;
+        sma_pos[r] = (uint16_t)i;
+        uint16_t nb = ((r >> 2) ^ (r >> 3) ^ (r >> 5) ^ (r >> 6) ^ (r >> 7) ^ (r >> 11) ^ (r >> 12) ^ (r >> 15)) & 1;
+        r = (uint16_t)((r << 1) | nb);
+    }
+}
+
+static void sma_sync(void)
+{
+    uint64_t k = ngl_port_reads - sma_synced;
+    sma_synced = ngl_port_reads;
+    if (k && sma_rng) sma_rng = sma_seq[((uint64_t)sma_pos[sma_rng] + k % 65535u) % 65535u];
+}
+
+static uint16_t sma_random(void)   /* this read's own step is counted after it (bus68k.c) */
+{
+    sma_sync();
+    return sma_rng;
 }
 
 /* ---------- PCM2 (prot_pcm2.cpp) and kof2k2 (prot_kof2k2.cpp) -------------------------------- */
@@ -459,6 +482,7 @@ void cart_prot_load(const char *set, bool decrypted)
     for (size_t i = 0; i < sizeof games / sizeof *games; i++) if (!strcasecmp(games[i].set, set)) pg = &games[i];
     if (pg) {
         prot = P_TABLE; sma = pg->sma; cart_fix_banktype = pg->fixbank;
+        if (sma && !sma_seq[0]) sma_tables();
         memset(cart_ram, 0, sizeof cart_ram);
         pvc = pg->pvc;
         if (decrypted) {
@@ -525,6 +549,7 @@ void cart_prot_reset(void)
 {
     mslugx_cmd = mslugx_counter = 0;
     sma_rng = 0x2345;
+    sma_synced = ngl_port_reads;
     memset(pvc_ram, 0, sizeof pvc_ram);
     if (prot == P_KOF98) kof98_overlay(kof98_default[0], kof98_default[1]);
 }
@@ -623,7 +648,9 @@ void cart_prot_state(ngstate_t *s)
 {
     ST_IO(s, mslugx_cmd);
     ST_IO(s, mslugx_counter);
+    if (st_saving(s)) sma_sync();
     ST_IO(s, sma_rng);
+    sma_synced = ngl_port_reads;
     ST_IO(s, pvc_ram);
     if (pg && pg->cartram) ST_IO(s, cart_ram);   /* only for these boards: other states keep their layout */
 }

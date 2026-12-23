@@ -44,29 +44,16 @@ If you want to support the project, you can buy me a döner:
 - Updates from inside the launcher, optionally checked automatically at startup.
 - Game titles from a DAT file in the ROM folder.
 
-### What's new in 0.20
+### What's new in 0.21
 
-- No game instruction runs from RAM any more: jump stubs that a few games build there now lead straight to
-  compiled code. Save states of these games (the World Heroes series) made with earlier versions cannot be
-  loaded.
-- Interrupts are taken at the same instruction as on the 68000, and the raster timer follows the hardware more
-  closely. The interrupt delay added in 0.19 is gone. Every game is translated again once, see
-  [Why games are translated again](#why-games-are-translated-again).
-- Cleaner sound: the sound chip is resampled with a proper filter, so high tones keep their level and no longer
-  turn into noise. The mix follows the MiSTer core, so the overall volume is about 6 dB lower than before.
-- A new CD music track no longer starts with a short remainder of the previous one.
-- With *Frame rate* set to 60 Hz, games no longer run too fast when vsync does not wait for the display.
-- Online play (experimental): host or join a game under *Play Online* in the game options, by address or, for
-  two players over the internet without port forwarding, by exchanging codes. See the
-  [manual](docs/MANUAL.md#playing-online). It has not been tested widely yet; please
-  [open an issue](https://github.com/vornoff/neogeo-launcher/issues) if something goes wrong.
-- Run-ahead (1 or 2 frames) makes games react earlier to your input; rewind goes back in time while you hold R
-  or the right stick button. Both are off by default. See the
-  [manual](docs/MANUAL.md#run-ahead-and-rewind).
-- Each player can be given a particular gamepad, and the gamepad buttons for the in-game menu can be chosen.
-- Screenshots (F12 or the in-game menu) are saved as PNG in a `screenshots` folder.
-- A portable AppImage keeps its translations and saves in its `.home` folder even when `XDG_CACHE_HOME` or
-  `XDG_DATA_HOME` is set.
+- These games no longer stop while you play: The King of Fighters '96 to 2002 (Yuri's Haoh Shoukou Ken), Metal
+  Slug (first boss), Art of Fighting 3 (CD, two players) and Shinsetsu Samurai Spirits (CD).
+- Real Bout Fatal Fury 2 and Battle Flip Shot now start in arcade mode (MVS).
+- 2020 Super Baseball (CD) no longer hangs when Start is held while the game loads.
+- Interrupts that arrive close together and the random numbers in Garou: Mark of the Wolves follow the
+  hardware more closely.
+- Menus show folders, file names, messages and descriptions in upper and lower case.
+- Every game is translated again once, see [Why games are translated again](#why-games-are-translated-again).
 
 All earlier changes are in the [changelog](CHANGELOG.md).
 
@@ -110,7 +97,8 @@ code. An address without compiled code stops the game, as described above.
 #### Why games are translated again
 
 A translation records for every instruction how the 68000 handles interrupts, and since 0.20 how the jump
-stubs in RAM lead to compiled code. Both changed in 0.20, so every game needs a new translation once. Up to
+stubs in RAM lead to compiled code. 0.21 finds more of a game's code and follows code that a game changes
+while it runs, so every game needs a new translation once. Up to
 0.18 the launcher also contained CPU interpreters for code the translation had missed; since 0.19 they are
 gone.
 

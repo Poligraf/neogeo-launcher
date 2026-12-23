@@ -318,7 +318,7 @@ override settings for that run.
 ### Examples
 
 ```text
-./NeoGeoLauncher-0.20-x86_64.AppImage ~/roms/neogeo/mslug.zip --fullscreen
+./NeoGeoLauncher-0.21-x86_64.AppImage ~/roms/neogeo/mslug.zip --fullscreen
 neogeo-launcher ~/roms/neogeo/kof98.zip --mvs --free-play 0
 neogeo-launcher.exe "D:\ROMs\Neo Geo CD\Metal Slug.chd" --region us
 ```

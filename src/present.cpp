@@ -740,7 +740,7 @@ void open_browser(const std::string &dir, const std::string &title, bool files_o
             std::string full = dir + "/" + (*files)[i];
             Row r = neoui::action((*labels)[i], [full]() {
                 if (load_preset(full, {})) {
-                    menu.say("SHADER: " + upper(short_name(full)));
+                    menu.say("SHADER: " + short_name(full));
                     menu_dirty = true;
                     while (menu.pages.size() > 2) menu.pages.pop_back();   /* back to the display page */
                 } else menu.say("SHADER ERROR: " + shader_error, 8000);
@@ -941,7 +941,7 @@ void display_page()
                                        "mask, subpixel layout, all parameters", chain != nullptr));
         rows.push_back(neoui::choice("SAVE FOR", { "ALL GAMES", "THIS GAME" }, []() { return shader_scope; },
                                      [](int v) { shader_scope = v; menu_dirty = true; }, "where the shader choice is stored"));
-        if (!shader_error.empty()) rows.push_back(neoui::header("ERROR: " + upper(shader_error)));
+        if (!shader_error.empty()) rows.push_back(neoui::header("ERROR: " + shader_error));
         rows.push_back(neoui::header("PICTURE"));
         rows.push_back(neoui::choice("DEFAULT PICTURE WIDTH", { "AUTO", "304 PIXELS", "320 PIXELS" },
                                      []() { return cfg.picture_width; },
@@ -1152,7 +1152,7 @@ void draw_toast()
     ImGuiViewport *vp = ImGui::GetMainViewport();
     ImDrawList *dl = ImGui::GetForegroundDrawList();
     float k = std::max(1.0f, std::floor(vp->Size.y / 360.0f)), sz = 8 * k;
-    std::string t = upper(toast);
+    const std::string &t = toast;
     float w = t.size() * sz + 8 * k;
     dl->AddRectFilled(ImVec2(vp->Pos.x + 6 * k, vp->Pos.y + 6 * k), ImVec2(vp->Pos.x + 6 * k + w, vp->Pos.y + 6 * k + sz + 8 * k),
                       IM_COL32(0, 0, 0, 191));

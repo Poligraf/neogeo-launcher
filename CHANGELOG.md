@@ -4,6 +4,22 @@ The version is kept in `VERSION`, raised for every release and shown in the libr
 `neogeo-launcher --version`. Release tags are `v<version>`; the AppImage is named
 `NeoGeoLauncher-<version>-x86_64.AppImage`.
 
+## 0.21 – 2026-12-23
+
+- The King of Fighters '96 to 2002 no longer stop during Yuri's Haoh Shoukou Ken (#64).
+- Metal Slug no longer stops at the first boss (#67).
+- The King of Fighters '96 no longer stops in some fights.
+- Art of Fighting 3 (CD) no longer stops in two-player fights.
+- Shinsetsu Samurai Spirits (CD) no longer stops in the opening and in fights.
+- Real Bout Fatal Fury 2 and Battle Flip Shot now start in arcade mode (MVS).
+- 2020 Super Baseball (CD) no longer hangs when Start is held while the game loads.
+- When two interrupts arrive close together, the more important one is taken first at the same point as on the
+  68000.
+- The random numbers of cartridges with the NEO-SMA protection chip, such as Garou: Mark of the Wolves, now follow
+  the hardware.
+- Menus show folders, file names, addresses, messages and descriptions in upper and lower case (#66).
+- Every game is translated again once.
+
 ## 0.20.1 – 2026-12-16
 
 - On Windows, games can be translated again after an update renamed the launcher to `NeoGeoLauncher-<version>.exe`

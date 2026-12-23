@@ -172,6 +172,10 @@ static void cdc_write8(uint32_t a, uint8_t v)
 }
 
 /* ---------- cartridge: addresses below $300000 ------------------------------ */
+/* Read bus cycles of the 68000 in the port zone $200000-$2FFFFF since power-on: each one steps the NEO-SMA random
+   generator (cart_prot.c). Data reads count here, after the read; the instruction stream and the 68000's dummy
+   reads count where their wait states do (Musashi ngl_insn_waits, translated code NGL_RDW in bus.h). */
+uint64_t ngl_port_reads;
 static inline uint32_t cart_ram_addr(uint32_t a) { return a < 0x100000 ? a : 0x100000 | (a & 0xFFFF); }
 static inline uint8_t cart_bank_read8(uint32_t a)
 {
@@ -203,7 +207,7 @@ uint8_t bus_read8(uint32_t a)
 {
     a &= 0xFFFFFF;
     if (ng->sys == SYS_AES && a < 0x300000) {
-        if (a >= 0x200000) return cart_bank_read8(a);
+        if (a >= 0x200000) { uint8_t v = cart_bank_read8(a); ngl_port_reads++; return v; }
         a = cart_ram_addr(a); WATCH("r8", a, ng->ram[a]); return ng->ram[a];
     }
     if (a < 0x200000) { WATCH("r8", a, ng->ram[a]); return ng->ram[a]; }
@@ -215,12 +219,14 @@ uint8_t bus_read8(uint32_t a)
     case 0x32:   /* REG_STATUS_A: coin slots 1/2 (active low, arcade mode), service, RTC bits 0 */
         return (a & 1) ? (uint8_t)(ngl_mvs ? 0x3F & ~(ngl_in_coin & 3) : 0x3F) : ng->sound_reply;
     case 0x34: return (a & 1) ? 0xFF : controller_read(ng->in_p2, ngl_in_p4);
-    case 0x38: /* bit 7 0 home system / 1 MVS, bit 4/5=0 card inserted, bit 6 write protection off */
+    case 0x38: /* bit 7 0 home system / 1 MVS, bit 4/5 = 0 card inserted, bit 6 = 1 card write-protected (the MVS
+                  BIOS returns error $85 before card writes when it is set, sp-s2 $C13A74/$C13F0A); without a card
+                  the open card lines read 1 */
         if (a & 1) return 0xFF;
         {
             uint8_t start = ng->in_status;
             if (ngl_ftc1b) start = (ngl_ftc1b_ctrlsel & 1 ? start >> 4 : start) & 0x05;
-            return (uint8_t)((ngl_mvs ? 0x80 : 0) | (ng->save_dir[0] ? 0x40 : 0x70) | (~start & 0x0F));
+            return (uint8_t)((ngl_mvs ? 0x80 : 0) | (ng->save_dir[0] ? 0x00 : 0x70) | (~start & 0x0F));
         }
     case 0x3C: { uint16_t w = video_lspc_read(a & ~1); return (a & 1) ? (uint8_t)w : w >> 8; }
     }
@@ -290,10 +296,11 @@ uint16_t bus_read16(uint32_t a)
 {
     a &= 0xFFFFFE;
     if (ng->sys == SYS_AES && a < 0x300000) {
-        if (a >= 0x200000) {
+        if (a >= 0x200000) {   /* one read bus cycle in the port zone (ngl_port_reads, after the read) */
             uint16_t pv;
-            if (cart_prot_read16(a, &pv)) return pv;
-            return (uint16_t)(cart_bank_read8(a) << 8 | cart_bank_read8(a + 1));
+            if (!cart_prot_read16(a, &pv)) pv = (uint16_t)(cart_bank_read8(a) << 8 | cart_bank_read8(a + 1));
+            ngl_port_reads++;
+            return pv;
         }
         a = cart_ram_addr(a); WATCH("r16", a, rd16(&ng->ram[a])); return rd16(&ng->ram[a]);
     }
@@ -388,8 +395,11 @@ unsigned int m68k_read_memory_32(unsigned int a) { return bus_read32(a); }
 void m68k_write_memory_8(unsigned int a, unsigned int v) { cpu_write8(a, (uint8_t)v); }
 void m68k_write_memory_16(unsigned int a, unsigned int v) { cpu_write16(a, (uint16_t)v); }
 void m68k_write_memory_32(unsigned int a, unsigned int v) { m68k_write_memory_16(a, v >> 16); m68k_write_memory_16(a + 2, v & 0xFFFF); }
-unsigned int m68k_read_disassembler_16(unsigned int a) { return bus_read16(a); }
-unsigned int m68k_read_disassembler_32(unsigned int a) { return bus_read32(a); }
+/* instruction stream reads of the interpreter: counted per instruction (ngl_insn_waits), not here */
+unsigned int ngl_peek16(unsigned int a) { uint64_t n = ngl_port_reads; uint16_t v = bus_read16(a); ngl_port_reads = n; return v; }
+unsigned int ngl_peek32(unsigned int a) { return ngl_peek16(a) << 16 | ngl_peek16(a + 2); }
+unsigned int m68k_read_disassembler_16(unsigned int a) { return ngl_peek16(a); }
+unsigned int m68k_read_disassembler_32(unsigned int a) { return ngl_peek32(a); }
 #endif
 
 void bus_init(void)

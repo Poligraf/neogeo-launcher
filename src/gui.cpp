@@ -659,7 +659,7 @@ void request_quit()
         std::vector<Row> rows;
         std::string busy = stem_of(g_job_path);
         if (!g_queue.empty()) busy += "  +" + std::to_string(g_queue.size()) + " QUEUED";
-        rows.push_back(neoui::info("TRANSLATING", upper(busy)));
+        rows.push_back(neoui::info("TRANSLATING", busy));
         rows.push_back(neoui::action("CANCEL TRANSLATIONS AND QUIT", []() {
             g_queue.clear();
             play_after_translation.clear();
@@ -794,7 +794,7 @@ void folder_browser(const std::string &dir, std::function<void(const std::string
             rows.push_back(neoui::action(".. (PARENT FOLDER)", [up, chosen]() { ui.pop(); folder_browser(up, chosen); }, up));
         for (auto &s : *subs) {
             std::string sub = dir.back() == '/' ? dir + s : dir + "/" + s;
-            rows.push_back(neoui::page_row(upper(s) + "/", [sub, chosen]() { folder_browser(sub, chosen); }, sub));
+            rows.push_back(neoui::page_row(s + "/", [sub, chosen]() { folder_browser(sub, chosen); }, sub));
         }
         return rows;
     }, nullptr, "A:OPEN/USE  B:BACK", [dir]() { return dir; });
@@ -820,10 +820,10 @@ void settings_page()
         rows.push_back(neoui::header("ROM FOLDERS"));
         for (size_t i = 0; i < g_cfg.rom_dirs.size(); i++) {
             std::string d = g_cfg.rom_dirs[i];
-            Row r = neoui::page_row(upper(d.substr(d.rfind('/') + 1)), [d]() {
+            Row r = neoui::page_row(d.substr(d.rfind('/') + 1), [d]() {
                 ui.push("ROM FOLDER", [d]() {
                     std::vector<Row> rr;
-                    rr.push_back(neoui::info("PATH", upper(d)));
+                    rr.push_back(neoui::info("PATH", d));
                     rr.push_back(neoui::action("REMOVE THIS FOLDER", [d]() {
                         g_cfg.rom_dirs.erase(std::remove(g_cfg.rom_dirs.begin(), g_cfg.rom_dirs.end(), d), g_cfg.rom_dirs.end());
                         save_settings(); rescan(); refresh_meta(); start_id_worker();
@@ -905,7 +905,7 @@ void settings_page()
                 g_cfg.shader_dir = d; save_settings(); pop_to(depth); ui.say("PRESET FOLDER SET");
             });
         }, "optional, next to the bundled Sonkun and guest presets (chosen in the in-game menu)", true,
-           []() { std::string d = g_cfg.shader_dir; return d.empty() ? std::string("NONE") : upper(d.substr(d.rfind('/') + 1)); }));
+           []() { std::string d = g_cfg.shader_dir; return d.empty() ? std::string("NONE") : d.substr(d.rfind('/') + 1); }));
         if (!g_cfg.shader_dir.empty())
             rows.push_back(neoui::action("CLEAR MY PRESETS FOLDER", []() { g_cfg.shader_dir.clear(); save_settings(); }));
         return rows;
@@ -1282,7 +1282,7 @@ void online_start(const std::string &path)
             rows.push_back(neoui::info("YOUR ADDRESS", addr));
             rows.push_back(neoui::info("", "IN THE INTERNET: YOUR PUBLIC ADDRESS"));
             rows.push_back(neoui::info("", "AND UDP PORT " + std::to_string(g_cfg.net_port) + " FORWARDED"));
-        } else rows.push_back(neoui::info("HOST", upper(g_cfg.net_host)));
+        } else rows.push_back(neoui::info("HOST", g_cfg.net_host));
         rows.push_back(neoui::action("CANCEL", []() { online_cancel(); }));
         return rows;
     }, [](int key, int) {
@@ -1380,8 +1380,8 @@ void online_page(const std::string &path)
             Row a = neoui::action("HOST ADDRESS", []() { online_edit_address(); },
                                   "A: type it (Enter keeps it, Ctrl+V pastes). Port 7000 unless given as :port");
             a.value = []() {
-                if (ui.capturing()) return upper(g_net.edit) + "_";
-                return g_cfg.net_host.empty() ? std::string("NOT SET") : upper(g_cfg.net_host);
+                if (ui.capturing()) return g_net.edit + "_";
+                return g_cfg.net_host.empty() ? std::string("NOT SET") : g_cfg.net_host;
             };
             rows.push_back(a);
             rows.push_back(neoui::action("PASTE ADDRESS", []() {
@@ -1475,7 +1475,7 @@ void game_options_page(const std::string &path)
         rows.push_back(neoui::info("LAST PLAYED", last_played_text(g.last_played)));
         if (!g.year.empty()) rows.push_back(neoui::info("YEAR", g.year));
         if (!g.maker.empty()) rows.push_back(neoui::info("MANUFACTURER", upper(g.maker)));
-        if (!g.set.empty()) rows.push_back(neoui::info("SET", upper(g.set)));
+        if (!g.set.empty()) rows.push_back(neoui::info("SET", g.set));
         return rows;
     }, nullptr, "A:OK  B:BACK", [path]() { return fit_title(path); });
 }

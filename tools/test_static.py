@@ -54,6 +54,16 @@ class StaticDiscovery(unittest.TestCase):
                 self.assertEqual(copied_code(image[:-2]), [])
 
 
+    def test_copy_up_to_end_word(self):
+        # LEA $140(PC),A0 / LEA $100200,A1 / MOVE.W (A0),(A1)+ / CMPI.W #$4E75,(A0)+ / BEQ out / BRA loop /
+        # NOP / JSR $100200 (Real Bout Fatal Fury 2 MVS).
+        image = bytearray(0x200)
+        image[0x100:0x11c] = bytes.fromhex('41fa 003e 43f9 0010 0200 32d0 0c58 4e75 6702 60f6 4e71 4eb9 0010 0200')
+        image[0x140:0x148] = bytes.fromhex('7001 4e71 4e75 4e71')
+        self.assertIn((0x140, 0x100200, bytes.fromhex('7001 4e71 4e75')), copied_code(bytes(image)))
+        image[0x118:0x11c] = bytes.fromhex('0010 0300')      # the call does not enter the copy
+        self.assertEqual(copied_code(bytes(image)), [])
+
     def test_code_built_through_pointer(self):
         # The level 1 vector uses $100200. LEA $100200,A0 / MOVE.L #$33FC0002,(A0)+ /
         # MOVE.L #$003C000C,(A0)+ / MOVE.W #$4E73,(A0)+ / RTS stores MOVE.W #2,$3C000C / RTE.
@@ -284,6 +294,76 @@ class StaticTables(unittest.TestCase):
                                     0x100: '0020 0050'})
         self.assertIn(0x240, starts)
         self.assertIn(0x270, starts)
+
+    def test_arms_with_shared_dispatch(self):
+        # Three arms load their own table and share: move.w (a0,d0.w),d0; adda.w d0,a0; jmp (a0) (KOF '98 #64).
+        parts = {0: '4a41 670a 6b10 41fa 0038 6010 4e71 41fa 0050 6008 4e71 41fa 0068 4e71'
+                    ' 3030 0000 d0c0 4ed0',
+                 0x40: '0006 ffff ffff 7001 4e75', 0x60: '0006 ffff ffff 7002 4e75',
+                 0x80: '0006 ffff ffff 7003 4e75'}
+        starts, _ = self.translate(parts)
+        for target in (0x246, 0x266, 0x286):
+            self.assertIn(target, starts)
+
+    def test_arms_with_index_read_on_one_side(self):
+        # As above, but the tail first branches: beq reads the word from the table, the other side takes a
+        # saved index (KOF '96 $025F74).
+        parts = {0: '4a41 670a 6b10 41fa 0038 6010 4e71 41fa 0050 6008 4e71 41fa 0068 4e71'
+                    ' 4a42 6704 3003 6004 3030 0000 d0c0 4ed0',
+                 0x40: '0006 ffff ffff 7001 4e75', 0x60: '0006 ffff ffff 7002 4e75',
+                 0x80: '0006 ffff ffff 7003 4e75'}
+        starts, _ = self.translate(parts)
+        for target in (0x246, 0x266, 0x286):
+            self.assertIn(target, starts)
+
+    def test_opcode_operands_stored_by_the_program(self):
+        # LEA $240.L,A4 / MOVE.W D1,(A4) / MOVE.B D2,3(A4) / RTS changes a short branch and the constant of a
+        # MOVEQ at $240 (Shinsetsu Samurai Spirits $07B700).
+        code = {0: '49f9 0000 0240 3881 1942 0003 6100 0034 4e75', 0x40: '6702 7205 4e75'}
+        image = bytearray(b'\xff' * 0x200)
+        for offset, text in code.items():
+            image[offset:offset + len(bytes.fromhex(text))] = bytes.fromhex(text)
+        with tempfile.TemporaryDirectory() as tmp:
+            path, stores = Path(tmp) / 'sample.bin', Path(tmp) / 'stores.txt'
+            path.write_bytes(bytes(image))
+            subprocess.run([BIN / 'm68krecomp', '--raw', path, '--base', '0x200', '--list-stores', stores],
+                           check=True, capture_output=True)
+            listed = stores.read_text()
+        self.assertEqual(listed, '000240 2\n000243 1\n')
+        _, source = self.translate(code, patched=listed)
+        self.assertEqual(source.count('uint16_t pw = '), 2)
+        self.assertIn('(uint32_t)(int32_t)(int8_t)pw', source)
+        ranges = re.findall(r'\{0x([0-9A-F]{6})u, 0x([0-9A-F]{6})u\}', self.generated_table)
+        self.assertFalse(any(int(lo, 16) <= 0x240 < int(hi, 16) for lo, hi in ranges))
+        _, source = self.translate(code)
+        self.assertNotIn('uint16_t pw = ', source)
+
+    def test_written_record_owns_no_code(self):
+        # The program fills in a record in front of a routine. The record decodes as code and runs across the
+        # start of the routine; a write to it must not invalidate the routine (Art of Fighting 3 CD $04E3C0).
+        parts = {0: '6100 004e 41fa 003a 4e71 1141 0007 4e75', 0x40: '7001 7002 7003 7004 7005 7006 0000 00ff',
+                 0x50: '7207 7408 4e75'}
+        self.translate(parts)
+        owner = dict(re.findall(r'\{0x([0-9A-F]{6})u, (\w+)', self.generated_table))
+        self.assertIn('000240', owner)
+        self.assertEqual(owner['000252'], owner['000250'])
+        self.assertNotEqual(owner['000252'], owner['000240'])
+
+    def test_script_fragment_storing_next_position(self):
+        # Script data ends in the word 4 (native call); the fragment calls a routine and stores the position
+        # behind its inline data (Metal Slug #67).
+        # The script address in A3 decodes as code across the start of the fragment.
+        parts = {0: '2250 3019 47fa 003a 4e91 4e75', 0x20: '7005 4e75',
+                 0x40: '0005 0070 0004 48e7 0082 4eb9 0000 0220 4cdf 4100 20bc 0000 0260 4e75 0001 ffff'}
+        starts, _ = self.translate(parts)
+        self.assertIn(0x246, starts)
+        # A fragment that waits: cmpi.w #$80,$74(a6); bhi to its rts (Metal Slug $074A18).
+        parts[0x40] = '0005 0070 0003 0c6e 0080 0074 6200 0008 20bc 0000 0260 4e75 0001 ffff'
+        starts, _ = self.translate(parts)
+        self.assertIn(0x246, starts)
+        parts[0x40] = parts[0x40].replace('0000 0260', '0000 0860')      # not a position behind the fragment
+        starts, _ = self.translate(parts)
+        self.assertNotIn(0x246, starts)
 
     def test_pc_relative_pointer_after_header(self):
         # pea $188(pc) passes a callback below $200; an immediate $188 stays excluded.

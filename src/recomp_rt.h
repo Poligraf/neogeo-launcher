@@ -6,7 +6,7 @@
 #include <stdbool.h>
 #include <neogeorecomp/neogeo.h>
 
-#define NGL_LIB_GENERATION 7  /* tools/recomp_ngcd.py LIB_GENERATION */
+#define NGL_LIB_GENERATION 12  /* tools/recomp_ngcd.py LIB_GENERATION */
 typedef struct {
     uint32_t writer, offset, source, target;
     ng_func_t producer, entry;

@@ -63,6 +63,8 @@ typedef struct {
     uint16_t reglist;      /* MOVEM mask as encoded */
     int      shift_reg;    /* shifts: count comes from Dn (src.reg) */
     int      data;         /* ADDQ/SUBQ/MOVEQ/TRAP/shift immediate, STOP/LINK operand */
+    int      op_patched;   /* NGL: the program stores into the opcode word of MOVEQ, ADDQ, SUBQ or a short Bcc;
+                            * the operand (and the condition) is read from program RAM */
 } insn_t;
 
 /* Reads a big-endian word of the image; returns 0 when outside it. */

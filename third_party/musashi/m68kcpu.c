@@ -813,7 +813,8 @@ void ngl_wait_set(const unsigned char wz[16])
 {
 	int i, any = 0;
 	for (i = 0; i < 16; i++) { ngl_wz[i] = wz[i]; any |= wz[i]; }
-	ngl_wait_any = any;
+	(void)any;
+	ngl_wait_any = 1;	/* set for every cartridge: the stream also counts its port zone reads (ngl_port_reads) */
 	if (ngl_cls[0x4E75]) return;
 	for (i = 0; i < 0x10000; i++) {
 		uint op = i, mode = (op >> 3) & 7, c = NC_SEQ;
@@ -855,15 +856,15 @@ static int ngl_cond(uint cond)
 	}
 }
 
-void ngl_insn_waits(void)
+/* instruction stream bus cycles of the instruction that just ended, weighted per zone: port = 0 gives its wait
+   clocks (ngl_wz), port = 1 the number of its reads in the cartridge port zone (NGL_PZ, NEO-SMA generator) */
+static int ngl_stream(int port)
 {
+#define NGL_Z(a) (port ? (int)NGL_PZ(a) : NGL_WZ(a))
 	uint op = REG_IR, ppc = REG_PPC, pc = REG_PC, mode = (op >> 3) & 7, reg = op & 7;
-	int len = ngl_imm_words + 1, wo = NGL_WZ(ppc), wn = NGL_WZ(pc) + NGL_WZ(pc + 2), c = 0;	/* wn: refill */
-	ngl_wdone = 1;
-	if (ngl_exc) {				/* trapped: refill already counted (m68ki_jump_vector) */
-		USE_CYCLES(ngl_exc_fetches(op, len) * wo);
-		return;
-	}
+	int len = ngl_imm_words + 1, wo = NGL_Z(ppc), wn = NGL_Z(pc) + NGL_Z(pc + 2), c = 0;	/* wn: refill */
+	if (ngl_exc)				/* trapped: refill already counted (m68ki_jump_vector) */
+		return ngl_exc_fetches(op, len) * wo;
 	switch (ngl_cls[op]) {
 	case NC_SEQ: c = len * wo; break;
 	case NC_BCCB: c = pc == ppc + 2 ? wo : wn; break;
@@ -872,7 +873,7 @@ void ngl_insn_waits(void)
 	case NC_DBCC:
 		if (pc != ppc + 4) c = wn;			/* loop */
 		else if (ngl_cond(op >> 8)) c = 2 * wo;		/* condition true */
-		else c = 2 * wo + NGL_WZ(ppc + 2 + MAKE_INT_16(m68k_read_memory_16(ADDRESS_68K(ppc + 2))));
+		else c = 2 * wo + NGL_Z(ppc + 2 + MAKE_INT_16(ngl_peek16(ADDRESS_68K(ppc + 2))));
 							/* counter expired: one fetch at the target, discarded */
 		break;
 	case NC_JMP: case NC_JSR:
@@ -881,11 +882,19 @@ void ngl_insn_waits(void)
 	case NC_RET: c = wn; break;
 	case NC_STOP: c = 0; break;
 	case NC_SRW: c = (len + 1) * wo; break;
-	case NC_DUMMYRD: c = len * wo + (ngl_last_wa ? NGL_WZ(ngl_last_wa) * ((op & 0xC0) == 0x80 ? 2 : 1) : 0); break;
-	case NC_MOVEMR: c = len * wo + (ngl_last_ra ? NGL_WZ(ngl_last_ra) : 0); break;	/* one word more */
-	case NC_TAS: c = len * wo - NGL_WZ(ngl_last_wa); break;
+	case NC_DUMMYRD: c = len * wo + (ngl_last_wa ? NGL_Z(ngl_last_wa) * ((op & 0xC0) == 0x80 ? 2 : 1) : 0); break;
+	case NC_MOVEMR: c = len * wo + (ngl_last_ra ? NGL_Z(ngl_last_ra) : 0); break;	/* one word more */
+	case NC_TAS: c = len * wo - (port ? 0 : NGL_WZ(ngl_last_wa)); break;	/* its write is part of the read cycle */
 	}
-	USE_CYCLES(c);
+	return c;
+#undef NGL_Z
+}
+
+void ngl_insn_waits(void)
+{
+	ngl_wdone = 1;
+	if (ngl_wait_any) USE_CYCLES(ngl_stream(0));
+	ngl_port_reads += (unsigned)ngl_stream(1);
 }
 
 #include "ngl_cycles.h"
@@ -1062,6 +1071,18 @@ void m68k_set_cpu_type(unsigned int cpu_type)
 	}
 }
 
+/* NGL: takes the interrupts seen at an instruction boundary. The end of the acceptance is a sample point like a
+   jump to the handler (fx68k): a higher level seen there is taken before the handler's first instruction. */
+static void ngl_take_interrupts(void)
+{
+	while (CPU_INT_LEVEL > FLAG_INT_MASK) {
+		m68ki_check_interrupts();
+		ngl_mus_last_lead = 6 + NGL_WZ(REG_PC);
+		if (GET_CYCLES() <= 0) break;
+		m68k_set_irq(ngl_irq_hook(ngl_mus_last_lead));
+	}
+}
+
 /* Execute some instructions until we use up num_cycles clock cycles */
 /* ASG: removed per-instruction interrupt checks */
 int m68k_execute(int num_cycles)
@@ -1087,10 +1108,12 @@ int m68k_execute(int num_cycles)
 			m68k_set_irq(k >= 0 ? lvl : 0);
 		} else if (!CPU_STOPPED)
 			m68k_set_irq(ngl_irq_hook(ngl_mus_last_lead));
+		ngl_take_interrupts();
+		if (GET_CYCLES() <= 0) return m68ki_initial_cycles - GET_CYCLES();	/* used up by the acceptance */
 	}
 
 	/* See if interrupts came in */
-	m68ki_check_interrupts();
+	else m68ki_check_interrupts();
 
 	/* Make sure we're not stopped */
 	if(!CPU_STOPPED)
@@ -1143,7 +1166,7 @@ int m68k_execute(int num_cycles)
 				}
 				ngl_mus_last_lead = lead;
 				if (lead < 0) { ngl_irq_hook(-1); break; }	/* STOP: the slice ends at its end */
-				else if (GET_CYCLES() > 0) { m68k_set_irq(ngl_irq_hook(lead)); m68ki_check_interrupts(); }
+				else if (GET_CYCLES() > 0) { m68k_set_irq(ngl_irq_hook(lead)); ngl_take_interrupts(); }
 			}
 
 			/* Trace m68k_exception, if necessary */

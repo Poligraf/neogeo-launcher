@@ -17,6 +17,8 @@ extern int *ngl_p_verify, *ngl_p_cart;
 #define ngl_code_page (ngl_p_code_page)
 #define ngl_verify    (*ngl_p_verify)
 #define ngl_cart      (*ngl_p_cart)
+extern uint64_t *ngl_p_port_reads;
+#define ngl_port_reads (*ngl_p_port_reads)
 #else
 extern uint8_t *ngl_ram;          /* 2 MiB 68k RAM of the NGCD */
 #endif
@@ -30,6 +32,7 @@ extern uint8_t ngl_code_page[32];      /* 64 KiB pages with active translated co
 extern int ngl_verify;                 /* verify mode: log writes */
 extern int ngl_cart;                   /* cartridge: $0-$FFFFF P-ROM (write-protected), $100000-$1FFFFF 64 KiB
                                           mirrored */
+extern uint64_t ngl_port_reads;        /* read bus cycles in the port zone $200000-$2FFFFF (NEO-SMA generator) */
 #endif
 static inline uint32_t ngl_mirror(uint32_t a) { return (ngl_cart && a >= 0x110000) ? (0x100000 | (a & 0xFFFF)) : a; }
 void ngl_verify_write(uint32_t a, int size, uint32_t v);
@@ -54,9 +57,15 @@ void ngl_verify_io(void);
 extern unsigned char ngl_wz[16];
 #define NGL_WZD(a) ngl_wz[((a) >> 20) & 15]
 #endif
+/* k read bus cycles in the zone of a that the translated code does not make itself (instruction stream, the
+   68000's dummy reads): their wait states, and in the cartridge port zone $200000-$2FFFFF their count, which
+   steps the NEO-SMA random generator (MiSTer rtl/io/neo_sma.sv: every falling nPORTOE); data reads count in the
+   launcher's bus (bus68k.c) */
+#define NGL_PZ(a) ((((uint32_t)(a)) & 0xF00000u) == 0x200000u)
+#define NGL_RDW(k, a) (ng_cycles += (k) * NGL_WZD((uint32_t)(a)), ngl_port_reads += NGL_PZ(a) ? (uint64_t)(k) : 0u)
 /* instruction stream: n words fetched in the zone of a; refill (2 words) at a jump target */
-#define NGL_FW(n, a) (ng_cycles += (n) * NGL_WZD((uint32_t)(a)))
-static inline void ngl_refill(uint32_t t) { ng_cycles += NGL_WZD(t) + NGL_WZD(t + 2); }
+#define NGL_FW(n, a) NGL_RDW(n, a)
+static inline void ngl_refill(uint32_t t) { NGL_RDW(1, t); NGL_RDW(1, t + 2); }
 
 static inline uint8_t ng_r8(uint32_t a) {
     a &= 0xFFFFFF;

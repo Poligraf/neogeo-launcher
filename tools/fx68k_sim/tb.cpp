@@ -1,6 +1,7 @@
 // fx68k testbench (ijor/fx68k, GPL, not part of this repository): runs 68000 words at $400 with zero-wait memory
 // (NOP everywhere, autovectors to $600) and prints every bus cycle (cycle of AS, R/W, address, program space) and IACK.
 // IPL_FROM=<cycle>: interrupt level 1 from that cycle on; IPL_HALF: set it between phi1 and phi2.
+// IPL3_FROM=<cycle>: level 3 from that cycle on (handler $700); the level 1 handler is then NOPs. See lead_nested.py.
 #include "Vfx68k.h"
 #include "verilated.h"
 #include <cstdio>
@@ -20,6 +21,9 @@ int main(int argc, char **argv)
     mem[2] = 0; mem[3] = 0x0400;                  // PC
     for (int v = 24; v < 32; v++) { mem[v*2] = 0; mem[v*2+1] = 0x0600; }   // autovectors -> $600
     mem[0x600/2] = 0x60FE;                        // handler: bra.s *
+    int ipl3 = getenv("IPL3_FROM") ? atoi(getenv("IPL3_FROM")) : -1;
+    unsigned last = ipl3 < 0 ? 0x600 : 0x700;     // stop at this handler
+    if (ipl3 >= 0) { mem[27*2+1] = 0x0700; mem[0x700/2] = 0x60FE; mem[0x600/2] = 0x4E71; }
     int a = 0x400 / 2;
     for (int i = 1; i < argc; i++) if (argv[i][0] != '+') mem[a++] = (uint16_t)strtoul(argv[i], 0, 16);
     t = new Vfx68k;
@@ -32,6 +36,7 @@ int main(int argc, char **argv)
     long cyc = 0; int lastAS = 1;
     for (; cyc < 3000; cyc++) {
         if (cyc >= ipl_from && !getenv("IPL_HALF")) { t->IPL0n = 0; }
+        if (ipl3 >= 0 && cyc >= ipl3) { t->IPL0n = 0; t->IPL1n = 0; }
         tick(1, 0);
         // bus: zero wait
         bool as = !t->ASn;
@@ -58,8 +63,9 @@ int main(int argc, char **argv)
         tick(0, 1);
         if (as && !t->eRWn && !iack && lastAS) printf("%5ld W %06x = %04x\n", cyc, addr, t->oEdb);
         lastAS = !as;
-        if (addr == 0x600 && as && t->eRWn) { printf("handler reached\n"); break; }
+        if (addr == last && as && t->eRWn) { printf("handler reached\n"); break; }
     }
+    if (ipl3 >= 0) printf("nested PC=%04x%04x\n", mem[0xFF6/2], mem[0xFF8/2]);
     // stacked PC (pushed below $1000)
     printf("stacked SR=%04x PC=%04x%04x\n", mem[0xFFA/2], mem[0xFFC/2], mem[0xFFE/2]);
     delete t;

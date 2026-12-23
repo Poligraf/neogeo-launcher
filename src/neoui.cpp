@@ -28,6 +28,14 @@ void load_font(const std::string &exe_dir)
 }
 ImFont *font() { return g_font; }
 
+/* descriptions keep their case (paths and file names depend on it) and start with a capital letter;
+   paths and single names stay as they are */
+static std::string sentence(std::string s)
+{
+    if (s.find(' ') != std::string::npos && s.find('/') == std::string::npos) s[0] = (char)toupper((unsigned char)s[0]);
+    return s;
+}
+
 std::string upper(std::string s)
 {
     for (auto &c : s) c = (char)toupper((unsigned char)c);
@@ -391,10 +399,10 @@ void Menu::draw(ImDrawList *dl, ImVec2 pos, ImVec2 size, const Style &st, Uint32
     std::string inf;
     Uint32 inf_since = sel_since_;
     if (!note_.empty() && !SDL_TICKS_PASSED(now, note_until_)) {
-        inf = upper(note_);
+        inf = note_;
         inf_since = note_since_;
         if (redraw_in_ms) *redraw_in_ms = std::min(*redraw_in_ms, note_until_ - now);
-    } else if (pg.sel >= 0 && pg.sel < n) inf = upper(rows[(size_t)pg.sel].desc);
+    } else if (pg.sel >= 0 && pg.sel < n) inf = sentence(rows[(size_t)pg.sel].desc);
     if (!inf.empty()) draw_field(x0, by, COL_GREY, inf, cols, inf_since, true);
     by += 12 * k;
     if (!st.status.empty()) { text(dl, x0, by, sz, COL_CYAN, fit(upper(st.status), cols), k); by += 12 * k; }

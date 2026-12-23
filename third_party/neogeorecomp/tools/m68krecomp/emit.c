@@ -84,6 +84,26 @@ static void ea_read(FILE *o, const ea_t *e, int size, const char *var, const cha
     }
 }
 
+/* NGL: the immediate of ADDI/CMPI/...; one the program overwrites comes from program RAM */
+static const char *imm_text(const insn_t *in, char *buf, size_t n) {
+    const char *t = utype(in->size);
+    uint32_t at = in->src.imm_at;
+    if (!in->src.patched) snprintf(buf, n, "(%s)0x%Xu", t, in->src.value);
+    else if (in->size == 1) snprintf(buf, n, "ngl_ram[ngl_mirror(0x%06Xu)]", at + 1);
+    else if (in->size == 2) snprintf(buf, n, "(uint16_t)(ngl_ram[ngl_mirror(0x%06Xu)] << 8 | ngl_ram[ngl_mirror(0x%06Xu)])", at, at + 1);
+    else snprintf(buf, n, "((uint32_t)ngl_ram[ngl_mirror(0x%06Xu)] << 24 | (uint32_t)ngl_ram[ngl_mirror(0x%06Xu)] << 16 | "
+                  "(uint32_t)ngl_ram[ngl_mirror(0x%06Xu)] << 8 | ngl_ram[ngl_mirror(0x%06Xu)])", at, at + 1, at + 2, at + 3);
+    return buf;
+}
+
+/* NGL: an opcode word the program overwrites, as pw; another instruction than the translated one ends the run
+ * like a missing entry */
+static void patched_word(FILE *o, const insn_t *in, unsigned mask) {
+    fprintf(o, "uint16_t pw = (uint16_t)(ngl_ram[ngl_mirror(0x%06Xu)] << 8 | ngl_ram[ngl_mirror(0x%06Xu)]); "
+            "if ((pw & 0x%04Xu) != 0x%04Xu) { CPU.pc = 0x%06Xu | ng_pc_hi; ng_bad_dispatch(CPU.pc); return; } ",
+            in->addr, in->addr + 1, mask, in->opcode & mask, in->addr);
+}
+
 static void write_dn(FILE *o, int reg, int size, const char *val) {
     if (size == 4) fprintf(o, "CPU.d[%d] = %s; ", reg, val);
     else if (size == 2) fprintf(o, "CPU.d[%d] = (CPU.d[%d] & 0xFFFF0000u) | (uint16_t)(%s); ", reg, reg, val);
@@ -226,6 +246,11 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
         fprintf(o, "CPU.a[%d] = %s; ", in->dst.reg, sz == 2 ? "SX16(v)" : "v");
         break;
     case OP_MOVEQ:
+        if (in->op_patched) {
+            patched_word(o, in, 0xFF00);
+            fprintf(o, "CPU.d[%d] = ng_logic32((uint32_t)(int32_t)(int8_t)pw); ", in->dst.reg);
+            break;
+        }
         fprintf(o, "CPU.d[%d] = ng_logic32(0x%08Xu); ", in->dst.reg, (uint32_t)in->data);
         break;
     case OP_LEA:
@@ -239,7 +264,7 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
     case OP_CLR:
         fprintf(o, "CPU.n = 0; CPU.z = 1; CPU.v = 0; CPU.c = 0; ");
         ea_write(o, &in->dst, sz, "0", "ad");
-        if (is_mem(&in->dst)) fprintf(o, "ng_cycles += %d * NGL_WZD(ad); ", sz == 4 ? 2 : 1);   /* NGL: the 68000 reads first */
+        if (is_mem(&in->dst)) fprintf(o, "NGL_RDW(%d, ad); ", sz == 4 ? 2 : 1);   /* NGL: the 68000 reads first */
         break;
     case OP_EXT:
         if (sz == 2) fprintf(o, "uint16_t r = ng_logic16((uint16_t)SX8(CPU.d[%d])); ", in->dst.reg);
@@ -270,7 +295,7 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
 
     case OP_MOVE_FROM_SR:
         ea_write(o, &in->dst, 2, "ng_get_sr()", "ad");
-        if (is_mem(&in->dst)) fprintf(o, "ng_cycles += NGL_WZD(ad); ");   /* NGL: the 68000 reads first */
+        if (is_mem(&in->dst)) fprintf(o, "NGL_RDW(1, ad); ");   /* NGL: the 68000 reads first */
         break;
     /* NGL: SR/CCR writes fetch one word more (the prefetch is refilled) */
     case OP_MOVE_TO_CCR:
@@ -307,13 +332,21 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
         alu_rmw(o, in, in->op, "s");
         break;
     case OP_ADDI: case OP_SUBI: case OP_ANDI: case OP_ORI: case OP_EORI: {
-        char imm[32];
-        snprintf(imm, sizeof(imm), "(%s)0x%Xu", t, in->src.value);
-        alu_rmw(o, in, in->op, imm);
+        char imm[256];
+        alu_rmw(o, in, in->op, imm_text(in, imm, sizeof(imm)));
         break;
     }
     case OP_ADDQ: case OP_SUBQ:
-        if (in->dst.mode == EA_AN) {
+        if (in->op_patched) {
+            patched_word(o, in, 0xF1FF);
+            fprintf(o, "uint32_t pq = (pw >> 9 & 7) ? (uint32_t)(pw >> 9 & 7) : 8u; ");
+            if (in->dst.mode == EA_AN) fprintf(o, "CPU.a[%d] %s= pq; ", in->dst.reg, in->op == OP_ADDQ ? "+" : "-");
+            else {
+                char imm[32];
+                snprintf(imm, sizeof(imm), "(%s)pq", t);
+                alu_rmw(o, in, in->op, imm);
+            }
+        } else if (in->dst.mode == EA_AN) {
             fprintf(o, "CPU.a[%d] %s= %du; ", in->dst.reg, in->op == OP_ADDQ ? "+" : "-", in->data);
         } else {
             char imm[32];
@@ -335,7 +368,10 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
         break;
     case OP_CMPI:
         ea_read(o, &in->dst, sz, "d", "ad");
-        fprintf(o, "ng_cmp%d((%s)0x%Xu, d); ", b, t, in->src.value);
+        {
+            char imm[256];
+            fprintf(o, "ng_cmp%d(%s, d); ", b, imm_text(in, imm, sizeof(imm)));
+        }
         break;
     case OP_CMPM:
         ea_read(o, &in->src, sz, "s", "as");
@@ -493,7 +529,7 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
                     sz == 2 ? "SX16(ng_r16(a))" : "ng_r32(a)", sz);
         }
         if (in->src.mode == EA_POSTINC) fprintf(o, "CPU.a[%d] = a; ", in->src.reg);
-        if (in->reglist) fprintf(o, "ng_cycles += NGL_WZD(a); ");   /* NGL: the 68000 reads one word more */
+        if (in->reglist) fprintf(o, "NGL_RDW(1, a); ");   /* NGL: the 68000 reads one word more */
         break;
     }
 
@@ -501,7 +537,7 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
         char val[48];
         snprintf(val, sizeof(val), "(uint8_t)(%s ? 0xFF : 0x00)", k_cc[in->cond]);
         ea_write(o, &in->dst, 1, val, "ad");
-        if (is_mem(&in->dst)) fprintf(o, "ng_cycles += NGL_WZD(ad); ");   /* NGL: the 68000 reads first */
+        if (is_mem(&in->dst)) fprintf(o, "NGL_RDW(1, ad); ");   /* NGL: the 68000 reads first */
         if (in->dst.mode == EA_DN && in->cond > 1)   /* NGL: 68000 Scc Dn costs 6 instead of 4 cycles when
                                                         true (ST/SF have fixed table values 6/4) */
             fprintf(o, "if (%s) ng_cycles += 2; ", k_cc[in->cond]);
@@ -513,6 +549,15 @@ void rc_emit_insn(FILE *o, const rc_ctx_t *ctx, const insn_t *in) {
         branch(o, ctx, in, in->target);
         break;
     case OP_BCC:
+        if (in->op_patched) {      /* condition and distance from program RAM; still a short Bcc */
+            patched_word(o, in, 0xF000);
+            fprintf(o, "int cc = 0; switch (pw >> 8 & 15) { ");
+            for (int c = 2; c < 16; c++) fprintf(o, "case %d: cc = %s; break; ", c, k_cc[c]);
+            fprintf(o, "default: cc = -1; } if (cc < 0 || !(pw & 0xFF) || (pw & 1)) { CPU.pc = 0x%06Xu | ng_pc_hi; "
+                    "ng_bad_dispatch(CPU.pc); return; } if (cc) { uint32_t t = 0x%06Xu + (uint32_t)(int32_t)(int8_t)pw; "
+                    "ngl_refill(t); CPU.pc = t | ng_pc_hi; return; } ng_cycles += -2; ", in->addr, in->addr + 2);
+            break;
+        }
         fprintf(o, "if (%s) { %s", k_cc[in->cond], rf);
         branch(o, ctx, in, in->target);
         fprintf(o, "} ng_cycles += %d; ", (in->opcode & 0xFF) ? -2 : 2);

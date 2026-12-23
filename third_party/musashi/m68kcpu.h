@@ -41,6 +41,7 @@ extern "C" {
 
 #include <assert.h>
 #include <limits.h>
+#include <stdint.h>
 
 #include <setjmp.h>
 
@@ -1100,6 +1101,13 @@ int ngl_hz(uint a);
 #endif
 #define NGL_BUSW(a) USE_CYCLES(NGL_WZ(a))
 void ngl_insn_waits(void);
+/* NGL: 68000 read bus cycles in the cartridge port zone $200000-$2FFFFF (NEO-SMA random generator, src/cart_prot.c).
+   Data reads count in the launcher's bus (bus68k.c); the instruction stream counts here with the same rules as its
+   wait states, so its own reads go through ngl_peek16/32, which count nothing. */
+extern uint64_t ngl_port_reads;
+#define NGL_PZ(a) ((((a)) & 0xF00000u) == 0x200000u)
+unsigned int ngl_peek16(unsigned int a);
+unsigned int ngl_peek32(unsigned int a);
 
 /* ---------------------------- Read Immediate ---------------------------- */
 
@@ -1137,7 +1145,7 @@ static inline uint m68ki_read_imm_16(void)
 #else
 	REG_PC += 2;
 	ngl_imm_words++;
-	return m68k_read_memory_16(ADDRESS_68K(REG_PC-2));	/* NGL: no data wait (counted per instruction) */
+	return ngl_peek16(ADDRESS_68K(REG_PC-2));	/* NGL: no data wait (counted per instruction) */
 #endif /* M68K_EMULATE_PREFETCH */
 }
 
@@ -1183,7 +1191,7 @@ static inline uint m68ki_read_imm_32(void)
 	m68ki_check_address_error(REG_PC, MODE_READ, FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
 	REG_PC += 4;
 	ngl_imm_words += 2;
-	return m68k_read_memory_32(ADDRESS_68K(REG_PC-4));	/* NGL: no data wait */
+	return ngl_peek32(ADDRESS_68K(REG_PC-4));	/* NGL: no data wait */
 #endif /* M68K_EMULATE_PREFETCH */
 }
 
@@ -1549,7 +1557,8 @@ static inline void m68ki_jump_vector(uint vector)
 	REG_PC = (vector<<2) + REG_VBR;
 	REG_PC = m68ki_read_data_32(REG_PC);
 	m68ki_pc_changed(REG_PC);
-	if (ngl_wait_any) { USE_CYCLES(NGL_WZ(REG_PC) + NGL_WZ(REG_PC + 2)); ngl_exc = 1; }	/* NGL: refill at the handler */
+	if (ngl_wait_any) USE_CYCLES(NGL_WZ(REG_PC) + NGL_WZ(REG_PC + 2));	/* NGL: refill at the handler */
+	ngl_port_reads += NGL_PZ(REG_PC) + NGL_PZ(REG_PC + 2); ngl_exc = 1;
 }
 
 
@@ -2217,6 +2226,7 @@ static inline void m68ki_exception_interrupt(uint int_level)
 
 	m68ki_jump(new_pc);
 	if (ngl_wait_any) USE_CYCLES(NGL_WZ(new_pc) + NGL_WZ(new_pc + 2));	/* NGL: refill at the handler */
+	ngl_port_reads += NGL_PZ(new_pc) + NGL_PZ(new_pc + 2);
 
 	/* Defer cycle counting until later */
 	USE_CYCLES(CYC_EXCEPTION[vector]);

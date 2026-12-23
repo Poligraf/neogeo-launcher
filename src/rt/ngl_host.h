@@ -11,7 +11,8 @@
 #include <stdint.h>
 #include <neogeorecomp/cpu.h>
 
-#define NGL_HOST_VERSION 4   /* 4: version 3 plus the object-relative callbacks (src/static_callbacks.h) */
+#define NGL_HOST_VERSION 5   /* 4: version 3 plus the object-relative callbacks (src/static_callbacks.h);
+                                5: port zone read count (NEO-SMA generator) */
 
 typedef struct {
     int version;
@@ -37,6 +38,7 @@ typedef struct {
     void     (*bind_pointer)(uint32_t a, unsigned offset, uint32_t value, uint32_t writer, uint32_t source);
     void     (*bind_skip)(uint32_t a, unsigned offset, uint32_t value, uint32_t writer);
     void     (*bind_branch)(uint32_t a, unsigned offset, uint32_t value, uint32_t writer);
+    uint64_t *port_reads;
 } ngl_host_t;
 
 typedef int (*ngl_bind_fn)(const ngl_host_t *h);            /* 0 = ok */

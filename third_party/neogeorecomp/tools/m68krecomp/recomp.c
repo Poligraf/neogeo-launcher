@@ -92,9 +92,17 @@ static const insn_t *decode_at(uint32_t a) {
     if (!r->cache[i]) {
         insn_t in;
         if (m68k_decode(a, img_read16, &in)) return NULL;
-        if (s_patched && in.op == OP_MOVE && in.src.mode == EA_IMM)
+        if (s_patched && in.src.mode == EA_IMM &&
+            (in.op == OP_MOVE || in.op == OP_CMPI || in.op == OP_ADDI || in.op == OP_SUBI || in.op == OP_ANDI ||
+             in.op == OP_ORI || in.op == OP_EORI))
             for (uint32_t b = in.src.imm_at; b < in.src.imm_at + (in.size == 4 ? 4u : 2u); b++)
                 if (patched_byte(b)) { in.src.patched = 1; s_patched_moves++; break; }
+        /* NGL: operands inside the opcode word: Shinsetsu Samurai Spirits $07B700 changes beq/bne and the
+         * distance of short branches, $07B6D8 the constants of moveq (options of the game) */
+        if (s_patched && (in.op == OP_MOVEQ || in.op == OP_ADDQ || in.op == OP_SUBQ ||
+                          (in.op == OP_BCC && in.len == 2)) && (patched_byte(a) || patched_byte(a + 1))) {
+            in.op_patched = 1; s_patched_moves++;
+        }
         /* NGL: jmp/jsr abs.l whose target the program rewrites (Cyber-Lip CD $0729E0: move.l #$00D9C8,$0729E2
          * and six more targets): the target is read from program RAM */
         if (s_patched && (in.op == OP_JMP || in.op == OP_JSR) && in.src.mode == EA_ABS && in.src.imm_at)
@@ -837,10 +845,15 @@ static void scan_threaded(int pass) {
  * and CD). The script layout is per game, hence brute force: every `lea 4(pc),An; rts` with an An that some
  * `jsr d(An)` uses ends a fragment; every even start up to 128 bytes before it whose straight-line decode
  * (forward branches inside the fragment allowed) lands exactly on the lea is a weak entry. Starts on the same
- * instruction chain share one seed. */
+ * instruction chain share one seed.
+ * Second form: the fragment stores the next position into the script pointer itself, move.l #next,(An); rts,
+ * with next behind its rts and the inline data of the fragment (Metal Slug $0749F2, entered by the jsr (a1) at
+ * $074668: ... jsr $4429E; movem.l (a7)+,a0/a6; move.l #$74A16,(a0); rts). These fragments call routines.
+ * Explored code around it proves nothing: a script address taken as a pointer decodes across the fragment
+ * start as well ($0749E8). Ordinary code storing such pointers only gains redundant weak entries (KOF '98). */
 static unsigned s_script_regs;
 static size_t s_script_seeds;
-static int fragment_reaches(uint32_t p, uint32_t e, uint8_t *chain, uint32_t lo) {
+static int fragment_reaches(uint32_t p, uint32_t e, uint8_t *chain, uint32_t lo, int stores) {
     uint32_t v = p;
     for (int i = 0; i < 64 && v <= e; i++) {
         if (v == e) return 1;
@@ -849,10 +862,17 @@ static int fragment_reaches(uint32_t p, uint32_t e, uint8_t *chain, uint32_t lo)
         if (!in || (in->opcode == 0 && rd16(v + 2) == 0)) return 0;
         switch (in->op) {
         case OP_BCC: case OP_DBCC:
-            if (in->target < p || in->target > e) return 0;
+            if (in->target < p || in->target > (stores ? e + 6 : e)) return 0;   /* also to the rts: wait here */
             break;
+        case OP_BSR: case OP_JSR: {
+            uint32_t t;
+            if (!stores) return 0;
+            if (in->op == OP_BSR ? (t = in->target, 1) : static_target(&in->src, &t))
+                if (t & 1) return 0;                     /* misdecoded */
+            break;
+        }
         case OP_ILLEGAL: case OP_LINEA: case OP_LINEF: case OP_STOP: case OP_TRAP: case OP_RTS: case OP_RTE:
-        case OP_RTR: case OP_BRA: case OP_BSR: case OP_JSR: case OP_JMP: case OP_RESET:
+        case OP_RTR: case OP_BRA: case OP_JMP: case OP_RESET:
             return 0;
         default: break;
         }
@@ -868,13 +888,18 @@ static void scan_script_fragments(void) {
         for (uint32_t off = 0; off + 6 <= r->size; off += 2) {
             uint32_t e = r->base + off;
             uint16_t lea = rd16(e);
-            if ((lea & 0xF1FF) != 0x41FA || !(s_script_regs & (1u << ((lea >> 9) & 7))) ||
-                rd16(e + 2) != 4 || rd16(e + 4) != 0x4E75) continue;
+            int stores = 0;                              /* move.l #next,(An); rts */
+            if ((lea & 0xF1FF) == 0x20BC && off + 8 <= r->size && rd16(e + 6) == 0x4E75) {
+                uint32_t to = rd32(e + 2);
+                stores = !(to & 1) && to >= e + 8 && to <= e + 8 + 128;
+            }
+            if (!stores && ((lea & 0xF1FF) != 0x41FA || !(s_script_regs & (1u << ((lea >> 9) & 7))) ||
+                            rd16(e + 2) != 4 || rd16(e + 4) != 0x4E75)) continue;
             uint32_t lo = e >= r->base + 128 ? e - 128 : r->base;
             uint8_t chain[64] = {0};
             for (uint32_t p = lo; p <= e; p += 2) {
-                if (chain[(p - lo) >> 1] || !fragment_reaches(p, e, NULL, lo)) continue;
-                fragment_reaches(p, e, chain, lo);
+                if (chain[(p - lo) >> 1] || !fragment_reaches(p, e, NULL, lo, stores)) continue;
+                fragment_reaches(p, e, chain, lo, stores);
                 region_t *pr = find(p);
                 if (pr->flags[(p - pr->base) >> 1] & F_SEED) continue;
                 add_seed(p);
@@ -1412,6 +1437,75 @@ static int inline_continuation(uint32_t t, uint32_t next, uint32_t *r, int *by_c
     return ok && in_own(*r);
 }
 
+/* NGL: several arms load different tables and branch into one shared dispatch (KOF '98 $039334-$0393AA: five
+ * arms with lea T(pc),a0; bra tail, tail: move.w (a0,d0.w),d0; ...; adda.w d0,a0; jmp (a0)). explore() visits
+ * the tail once, with the tables of the arms seen until then. An arm that reaches it later is followed here
+ * from the join with the table bases it carries, along the straight path to the dispatch. */
+static long s_join_tables;
+/* Conditional branches on the way are followed on both sides (KOF '96 $025F74: only one side reads the word
+ * from the table, the other one takes an index saved earlier). */
+static void follow_joined_table(uint32_t pc, uint32_t table, int an, int word, int rel, int ptr, int left, int forks) {
+    /* word: Dn = word from the table; rel: An = table + word; ptr: An = long from the table */
+    while (left-- > 0) {
+        const insn_t *in = decode_at(pc);
+        if (!in) return;
+        int sreg = in->src.reg & 7, dreg = in->dst.reg & 7;
+        int indexed = in->src.mode == EA_IDX && sreg == an && in->src.disp == 0;
+        if (in->op == OP_JMP || in->op == OP_JSR) {
+            size_t before = s_nwork;
+            if (in->src.mode == EA_IND && rel == sreg) scan_selfrel_table(table);
+            else if (in->src.mode == EA_IND && ptr == sreg) scan_long_table(table);
+            else if (indexed && word >= 0 && in->src.xreg == word) scan_selfrel_table(table);
+            if (s_nwork != before) s_join_tables++;
+            return;
+        }
+        if (in->op == OP_BRA) { pc = in->target; continue; }
+        if (in->op == OP_BSR || in->op == OP_RTS || in->op == OP_RTE || in->op == OP_RTR ||
+            in->op == OP_ILLEGAL || in->op == OP_LINEA || in->op == OP_LINEF) return;
+        if (in->op == OP_BCC && forks > 0) follow_joined_table(in->target, table, an, word, rel, ptr, left, --forks);
+        if (in->op == OP_MOVE && in->size == 2 && indexed && in->dst.mode == EA_DN) word = dreg;
+        else if (in->op == OP_ADDA && dreg == an && ((in->src.mode == EA_DN && word == sreg) || indexed)) rel = an;
+        else if (in->op == OP_LEA && indexed && word >= 0 && in->src.xreg == word) rel = dreg;
+        else if (in->op == OP_MOVEA && in->size == 4 && indexed) ptr = dreg;
+        else if ((in->op == OP_LEA || in->op == OP_MOVEA) && dreg == an) return;    /* another base */
+        pc += (uint32_t)in->len;
+    }
+}
+static void scan_joined_tables(uint32_t a, const uint32_t *lea, const int *idx_word) {
+    for (int an = 0; an < 7; an++) {
+        if (!lea[an]) continue;
+        int word = -1;                               /* the word may have been read before the join */
+        for (int k = 0; k < 8; k++) if (idx_word[k] == an + 1) word = k;
+        follow_joined_table(a, lea[an], an, word, -1, -1, 32, 3);
+    }
+}
+
+/* NGL: `lea X(pc),An` followed by a store through An: X is a record that the program fills in, not code. Art of
+ * Fighting 3 CD $04E3DA: lea "voice_01.pcm"(pc),a0 / move.b d1,$7(a0) / move.l #0,$E(a0). The text decodes as code
+ * and ran into the routine behind it ($04E4A2); the store then invalidated that routine too. The marked address
+ * keeps its entry, but owns no code that a real reference also reaches. */
+static long s_written_records;
+static void note_written_record(uint32_t pc, int an, uint32_t x) {
+    region_t *r = find(x);
+    if (!r || (x & 1)) return;
+    for (int i = 0; i < 8; i++) {
+        const insn_t *in = decode_at(pc);
+        if (!in || in->op == OP_JMP || in->op == OP_JSR || in->op == OP_BRA || in->op == OP_BSR || in->op == OP_BCC ||
+            in->op == OP_DBCC || in->op == OP_RTS || in->op == OP_RTE || in->op == OP_RTR || in->op == OP_ILLEGAL ||
+            in->op == OP_LINEA || in->op == OP_LINEF) return;
+        if (in->op == OP_MOVE && (in->dst.reg & 7) == an &&
+            (in->dst.mode == EA_IND || in->dst.mode == EA_POSTINC ||
+             (in->dst.mode == EA_D16 && (int32_t)in->dst.disp >= 0 && in->dst.disp < 64))) {
+            uint8_t *f = &r->flags[((x & 0xFFFFFF) - r->base) >> 1];
+            if (!(*f & F_DATA)) { *f |= F_DATA; s_written_records++; }
+            return;
+        }
+        if ((in->op == OP_LEA || in->op == OP_MOVEA || in->op == OP_ADDA || in->op == OP_SUBA) &&
+            (in->dst.reg & 7) == an) return;
+        pc += (uint32_t)in->len;
+    }
+}
+
 static void explore(uint32_t seed) {
     s_gen++;
     uint32_t *stack = NULL, *list = NULL;
@@ -1445,7 +1539,7 @@ static void explore(uint32_t seed) {
         region_t *r = find(a);
         if (!r || (a & 1)) continue;
         uint32_t w = (a - r->base) >> 1;
-        if (r->visit[w] == s_gen) continue;
+        if (r->visit[w] == s_gen) { scan_joined_tables(a, lea_pc, idx_word); continue; }
         const insn_t *in = decode_at(a);
         if (!in) continue;
         /* NGL: a zero run (8 zero bytes = ori.b #0,d0 twice) is not code but empty memory - do not include
@@ -1472,6 +1566,8 @@ static void explore(uint32_t seed) {
                     if (dr) dr->flags[((eas[e]->value & 0xFFFFFF) - dr->base) >> 1] |= F_DATA;
                 }
         }
+        if (in->op == OP_LEA && in->src.mode == EA_PCD16)
+            note_written_record(next, in->dst.reg & 7, in->src.value & 0xFFFFFF);
         if (in->op == OP_LEA && in->src.mode == EA_PCD16) {
             lea_pc[in->dst.reg] = in->src.value; lea_back[in->dst.reg] = lea_fwd[in->dst.reg] = self_rel[in->dst.reg] = two_level[in->dst.reg & 7] = 0;
             for (int k = 0; k < 8; k++) {
@@ -1854,7 +1950,7 @@ static uint8_t *code_cover(const region_t *r) {
             uint32_t a = s_rt[i].addrs[k];
             const insn_t *in = decode_at(a);
             if (!in || a < r->base || a >= r->base + r->size) continue;
-            for (uint32_t b = a; b < a + (uint32_t)in->len && b < r->base + r->size; b++)
+            for (uint32_t b = a + (in->op_patched ? 2u : 0u); b < a + (uint32_t)in->len && b < r->base + r->size; b++)
                 if (!(in->src.patched && b >= in->src.imm_at &&
                       b < in->src.imm_at + (in->size == 4 || in->src.mode == EA_ABS ? 4u : 2u)))
                     cov[b - r->base] = 1;
@@ -2136,6 +2232,8 @@ static int generate(const char *out, int nfiles, const char *name, int scan_poin
     if (s_ptab_tables) fprintf(stderr, "[m68krecomp] self-relative tables passed by callers: %zu tables\n", s_ptab_tables);
     if (s_seg_seeds) fprintf(stderr, "[m68krecomp] code words with a constant high word: %ld entries\n", s_seg_seeds);
     if (s_long_list) fprintf(stderr, "[m68krecomp] code pointers from sequential lists: %ld entries\n", s_long_list);
+    if (s_join_tables) fprintf(stderr, "[m68krecomp] tables of arms with a shared dispatch: %ld\n", s_join_tables);
+    if (s_written_records) fprintf(stderr, "[m68krecomp] records loaded by lea and written: %ld\n", s_written_records);
     if (s_offtab_seeds) fprintf(stderr, "[m68krecomp] offset tables with base: %zu entries\n", s_offtab_seeds);
     if (s_slot_seeds) fprintf(stderr, "[m68krecomp] jump table slots (runs >= 4): %zu entries\n", s_slot_seeds);
     if (s_thr_seeds) fprintf(stderr, "[m68krecomp] Threaded Code: %d Basis(en), %zu Handler\n", s_nthr, s_thr_seeds);
@@ -2407,12 +2505,43 @@ int ng_recomp_main(int argc, char **argv, const ng_game_t *game) {
     return generate(out, nfiles, game->name, scan_pointers);
 }
 
+/* NGL: --list-stores FILE: MOVE stores through an address register that LEA loaded with a constant, as
+ * "address size" lines for --patched-list (Shinsetsu Samurai Spirits $07B700: lea $31734.l,a4 ...
+ * move.w d1,$C(a4) into a branch). Followed in code order up to a call, a return or a change of the register;
+ * the arms in between that only select the values do not matter. */
+static int list_stores(const char *path, uint32_t base, uint32_t size) {
+    FILE *o = fopen(path, "w");
+    if (!o) { fprintf(stderr, "error: cannot write %s\n", path); return 1; }
+    for (uint32_t a = base; a + 4 <= base + size; a += 2) {
+        insn_t lea, in;
+        uint16_t w = rd16(a);
+        if ((w & 0xF1FF) != 0x41F9 && (w & 0xF1FF) != 0x41FA && (w & 0xF1FF) != 0x41F8) continue;
+        if (m68k_decode(a, img_read16, &lea) || lea.op != OP_LEA) continue;
+        int an = lea.dst.reg & 7;
+        uint32_t x = lea.src.value & 0xFFFFFF, pc = a + (uint32_t)lea.len;
+        if (x >= 0x200000) continue;
+        for (int i = 0; i < 96 && pc < base + size; i++, pc += (uint32_t)in.len) {
+            if (m68k_decode(pc, img_read16, &in)) break;
+            if (in.op == OP_BSR || in.op == OP_JSR || in.op == OP_JMP || in.op == OP_RTS || in.op == OP_RTE ||
+                in.op == OP_RTR || in.op == OP_ILLEGAL || in.op == OP_LINEA || in.op == OP_LINEF ||
+                in.op == OP_MOVEM_TO_REG || in.op == OP_EXG || in.op == OP_UNLK) break;
+            if ((in.op == OP_LEA || in.op == OP_MOVEA || in.dst.mode == EA_AN) && (in.dst.reg & 7) == an) break;
+            if ((in.src.mode == EA_POSTINC || in.src.mode == EA_PREDEC) && (in.src.reg & 7) == an) break;
+            if ((in.dst.mode == EA_POSTINC || in.dst.mode == EA_PREDEC) && (in.dst.reg & 7) == an) break;
+            if (in.op != OP_MOVE || (in.dst.reg & 7) != an || (in.dst.mode != EA_IND && in.dst.mode != EA_D16)) continue;
+            uint32_t d = (x + (in.dst.mode == EA_D16 ? (uint32_t)in.dst.disp : 0u)) & 0xFFFFFF;
+            if (d < 0x200000 && !(in.size > 1 && (d & 1))) fprintf(o, "%06x %d\n", d, in.size);
+        }
+    }
+    return fclose(o) ? 1 : 0;
+}
+
 /* ---- raw images ----
  * m68krecomp --raw FILE --base ADDR [--entry ADDR]... --prefix P --out DIR
  * Recompiles a flat big-endian 68000 image (the conformance corpus uses
  * this); seeds are the given entries plus the usual pointer scan. */
 int rc_raw_main(int argc, char **argv) {
-    const char *raw = NULL, *out = "generated", *entries_file = NULL, *xrefs[64];
+    const char *raw = NULL, *out = "generated", *entries_file = NULL, *stores = NULL, *xrefs[64];
     uint32_t base = 0, ents[32];
     int nents = 0, nfiles = 1, nxrefs = 0;
     for (int i = 1; i < argc; i++) {
@@ -2437,6 +2566,7 @@ int rc_raw_main(int argc, char **argv) {
         }
         else if (!strcmp(a, "--split-writable")) s_split_writable = 1;
         else if (!strcmp(a, "--patched-list") && next) { s_patched_list = next; i++; }   /* NGL: RAM code */
+        else if (!strcmp(a, "--list-stores") && next) { stores = next; i++; }
         else if (!strcmp(a, "--sweep")) s_sweep = 1;                                 /* NGL: linear sweep */
         else if (!strcmp(a, "--xref") && next && nxrefs < 64) { xrefs[nxrefs++] = next; i++; }   /* NGL: pointers from other modules */
         else if (!strcmp(a, "--callee") && next && s_nfreg >= 4) i++;
@@ -2467,7 +2597,7 @@ int rc_raw_main(int argc, char **argv) {
             return 2;
         }
     }
-    if (!raw || (!nents && !entries_file)) { fprintf(stderr, "error: --raw and at least one --entry are required\n"); return 2; }
+    if (!raw || (!nents && !entries_file && !stores)) { fprintf(stderr, "error: --raw and at least one --entry are required\n"); return 2; }
     if ((s_split_writable || s_block_limit != ROUTINE_MAX) && !s_exact) {
         fprintf(stderr, "error: writable splitting and block limits require --exact\n");
         return 2;
@@ -2492,6 +2622,7 @@ int rc_raw_main(int argc, char **argv) {
     }
     fclose(f);
     add_region("raw", base, size, img);
+    if (stores) return list_stores(stores, base, size);
     if (collect_patched_imm()) return 1;
     for (int i = 0; i < nents; i++) add_seed(ents[i]);
     if (entries_file && load_entries(entries_file)) return 1;

@@ -15,7 +15,7 @@ Developer mode (--profile-build with NGL_REFERENCE_CPUS=ON):
   --learn: no new training run; translate the existing profiles plus learned.txt (collected by
            the launcher during normal play), check briefly and replace game.so atomically.
            A full run also includes learned.txt, so nothing learned is lost.
-  --split-writable: separate disjoint spans of writable 68000 code for finer invalidation.
+  --split-writable: no effect, the default since generation 12 (separate spans of writable 68000 code).
   --media-only: build directly from CD or cartridge media without running the game or using profiles.
 Everything generated is derived from copyrighted code: it stays local.
 """
@@ -325,7 +325,13 @@ def build(work, mods, jobs, generation=3):
 # 5: interrupt sampling point per instruction as in fx68k (CPU.lead).
 # 6: used by the former callback pilot (never shipped).
 # 7: object-relative callbacks replace the RAM stubs (compiled callback edges, no RAM instruction runs).
-LIB_GENERATION = 7
+# 8: instruction stream and dummy reads in the port zone are counted (NEO-SMA random generator, NGL_RDW).
+# 9: tables of arms with a shared dispatch (#64), script fragments that store the next position (#67).
+# 10: shared dispatch behind a conditional branch, copies into work RAM up to an end word.
+# 11: records that the program writes own no code (Art of Fighting 3 CD).
+# 12: spans of writable code are always separate functions (--split-writable is the default); operands in the
+#     opcode word and immediates that the program stores to through LEA'd registers are read at run time.
+LIB_GENERATION = 12
 
 def stored_bytes(mods, path):
     """Bytes the program stores to with MOVE.B/W/L Dn/An/#imm to an absolute address (Cyber-Lip CD $0722C8:
@@ -346,6 +352,12 @@ def stored_bytes(mods, path):
             if op & 0x0200: dest = int.from_bytes(data[ext:ext + 4], 'big') & 0xFFFFFF
             else: dest = int.from_bytes(data[ext:ext + 2], 'big', signed=True) & 0xFFFFFF
             if dest < 0x200000 and not (size > 1 and dest & 1): out.add((dest, size))
+        # Stores through an address register loaded by LEA (Shinsetsu Samurai Spirits $07B700), decoded in C
+        r = subprocess.run([RECOMP, '--raw', m['path'], '--base', hex(m['base']), '--list-stores', path],
+                           capture_output=True, text=True)
+        if r.returncode: raise SystemExit(f'm68krecomp --list-stores failed: {r.stderr.strip()[:200]}')
+        for line in open(path):
+            d, n = line.split(); out.add((int(d, 16), int(n)))
     if not out: return None
     with open(path, 'w') as f:
         f.write(''.join(f'{d:06x} {n}\n' for d, n in sorted(out)))
@@ -376,8 +388,9 @@ def generate(work, prg, loads, misses, a, tag, ram_modules=()):
         ef = os.path.join(work, f'entries_m{i}.txt')
         open(ef, 'w').write(''.join(f'{e:06x}\n' for e in ents))
         nfiles = 8
-        split_writable = getattr(a, 'split_writable', False) and (
-            'ram' in m or not is_cartridge(a.disc))
+        # Always on for writable code: a write to data in front of a routine otherwise invalidates code behind
+        # it that the misread data owned (Shinsetsu Samurai Spirits $020B1C / $020B34).
+        split_writable = not a.fast and ('ram' in m or not is_cartridge(a.disc))
         # BANKX...: cartridge banks at an arbitrary base (SMA/PVC) overlap in the P-ROM; with the linear
         # sweep each base would produce ~40 MB of source (also from data) - translate only from entries there
         while True:                          # keep files small: gcc needs ~70x the source size
@@ -597,6 +610,21 @@ def copied_code(rom):
                 if w(pc) & 7 == z: holders.add((w(pc) >> 9) & 7)
                 pc += 2
         loop = pc
+        # Plain copy up to and including an end word (Real Bout Fatal Fury 2 MVS $001528: move.w (a0),(a1)+ /
+        # cmpi.w #$4E75,(a0)+ / beq out / bra loop, later jsr $10FC28), also closed by one BNE.
+        if w(pc) == (0x30D0 | z << 9 | x) and w(pc + 2) == 0x0C58 | x:
+            end, pc = w(pc + 4), pc + 6
+            if w(pc) >> 8 == 0x67 and w(pc) & 0xFF == 2: pc += 2; close = 0x60
+            else: close = 0x66
+            if w(pc) >> 8 != close or pc + 2 + int.from_bytes(rom[pc + 1:pc + 2], 'big', signed=True) != loop: continue
+            pc += 2
+            if not any(w(q) in (0x4EB9, 0x4EF9) and int.from_bytes(rom[q + 2:q + 6], 'big') & 0xFFFFFF == address
+                       for q in range(pc, pc + 64, 2)): continue
+            stop = source
+            while stop + 2 <= len(rom) and stop - source < 0x1000 and w(stop) != end: stop += 2
+            if w(stop) == end and address + stop + 2 - source <= WRAM_HI:
+                found.append((source, address, bytes(rom[source:stop + 2])))
+            continue
         if w(pc) & 0xF1F8 != 0x3018 or w(pc) & 7 != x: continue
         k = (w(pc) >> 9) & 7; pc += 2
         body = []
@@ -998,7 +1026,7 @@ def main():
     ap.add_argument('--train-random', type=int, default=6000, metavar='N',
                     help='additional training with N frames of random input (0 = off)')
     ap.add_argument('--split-writable', action='store_true',
-                    help='split disjoint CD and copied RAM code into independent invalidation spans')
+                    help='no effect: always on in exact mode')
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument('--profile-build', action='store_true', help='developer build only: train with reference CPUs')
     mode.add_argument('--media-only', action='store_true',

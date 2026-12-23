@@ -323,6 +323,7 @@ bool recomp_load_library(const char *path)
         host.bind_pointer = ngl_bind_pointer;
         host.bind_skip = ngl_bind_skip;
         host.bind_branch = ngl_bind_branch;
+        host.port_reads = &ngl_port_reads;
         if (bind(&host)) {
             snprintf(load_error, sizeof load_error, "game library built for another launcher version");
             port_log("recomp: %s was built for another launcher version\n", path);
@@ -611,7 +612,8 @@ static void ram_snapshot(uint32_t pc)
  * exit; 255 = control flow: 6 plus the wait of the refill at the target). irq_valid_at holds per level the
  * cycle from which the LSPC drives IPL (recomp_irq_at). A pending level that is not yet visible lets one more
  * instruction run (irq_recheck). In STOP the 68000 samples every 4 cycles from 2 cycles before the end of
- * STOP and starts the exception 6 cycles after the sample. */
+ * STOP and starts the exception 6 cycles after the sample. The end of the interrupt acceptance is a sample
+ * point like a jump to the handler: a higher level seen there is taken before the handler's first instruction. */
 static int64_t irq_valid_at[8];
 static int64_t stop_end = -1;              /* end of the STOP instruction, -1 = not stopped */
 static int irq_recheck;
@@ -633,19 +635,21 @@ static void take_irq(int lvl)
                                                   (ng_exception counts 34) + E clock sync */
     CPU.ipl = (uint8_t)lvl;
     CPU.stopped = 0;
+    CPU.lead = 255;                            /* the next sample point is the start of the handler */
     stop_end = -1;
 }
 
-/* interrupt acceptance at an instruction boundary (CPU.pc 24 bits, ng_pc_hi set) */
-static void accept_irq(void)
+/* interrupt acceptance at an instruction boundary (CPU.pc 24 bits, ng_pc_hi set); true if one was taken */
+static bool accept_irq(void)
 {
     irq_recheck = 0;
-    if (CPU.stopped) return;                   /* recomp_run_to: stop_irq_time */
+    if (CPU.stopped) return false;                 /* recomp_run_to: stop_irq_time */
     stop_end = -1;
     int lead = CPU.lead == 255 ? 6 + NGL_WZD(CPU.pc) : CPU.lead;
     int lvl = irq_seen_at(ng->irq_pending, irq_valid_at, ng_cycles - lead);
-    if (lvl && (lvl > CPU.ipl || lvl == 7)) { take_irq(lvl); return; }
+    if (lvl && (lvl > CPU.ipl || lvl == 7)) { take_irq(lvl); return true; }
     irq_recheck = irq_unseen(ng->irq_pending, CPU.ipl);   /* not yet seen: one more instruction */
+    return false;
 }
 
 /* run up to cycle pos of the current line (recomp_line_begin starts a line); the line may be split at events
@@ -660,14 +664,16 @@ int recomp_run_to(int pos)
         ng_pc_hi = CPU.pc & 0xFF000000u;
         CPU.pc &= 0xFFFFFF;
         sr_written = 0;
-        accept_irq();
+        if (accept_irq()) { CPU.pc |= ng_pc_hi; continue; }   /* sample again at the handler, or the run ends */
         if (CPU.stopped) {                            /* STOP: sample every 4 cycles (irq_stop_time) */
             if (stop_end < 0) stop_end = ng_cycles;
             int lvl = 0;
             int64_t b = irq_stop_time(ng->irq_pending, CPU.ipl, irq_valid_at, stop_end, target, &lvl);
-            if (b >= 0) {                             /* then runs one instruction, as Musashi does */
+            if (b >= 0) {
                 if (b > ng_cycles) ng_cycles = b;
                 take_irq(lvl);
+                CPU.pc |= ng_pc_hi;
+                continue;
             } else {
                 CPU.pc |= ng_pc_hi;
                 ng_cycles = target;

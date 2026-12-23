@@ -212,6 +212,7 @@ bool     cart_prot_known(const char *set);
 void     cart_prot_load(const char *set, bool decrypted);
 extern int cart_fix_banktype;
 void     cart_prot_reset(void);
+extern uint64_t ngl_port_reads;   /* bus68k.c: 68000 read bus cycles in the port zone $200000-$2FFFFF */
 bool     cart_prot_read16(uint32_t a, uint16_t *v);
 bool     cart_prot_write16(uint32_t a, uint16_t v);
 bool     cart_prot_write8(uint32_t a, uint8_t v);

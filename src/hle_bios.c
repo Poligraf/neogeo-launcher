@@ -74,6 +74,7 @@ void ngl_mus_set_hle_sr(uint16_t sr);
 #define RAM(a) ng->ram[(a) & 0x1FFFFF]
 
 static uint8_t prev_in[2], rep_timer[2];
+#define INPUTS_UNREAD 0xFF   /* prev_in after a start: nothing read yet (no pad sends all directions at once) */
 static uint8_t cdda_last_track;
 static int cdda_mailbox = -1;   /* Z80 address of the CD-DA mailbox, -1 = none */
 
@@ -800,6 +801,14 @@ static void call_game(bool native_cpu, uint32_t entry, uint32_t ret)
     cpu_set_pc(native_cpu, entry);
 }
 
+/* Every BIOS builds START_FLAG in D0 (moveq #0,d0 ... move.b d0,START_FLAG; sp-s2 $C116D0, neo-epo $C11422 and
+   the CD BIOS alike) and still holds it at jsr $128. Battle Flip Shot $7DA loads only the low byte of D0 and then
+   indexes a table with D0.w: with the caller's D0 it jumped to a random address on an MVS. */
+static void player_start_args(bool native_cpu)
+{
+    cpu_set_reg(native_cpu, HLE_D0, RAM(BIOS_START_FLAG));
+}
+
 /* ---------- input (SYSTEM_IO) ----------------------------------------------- */
 static void update_player(int p, uint8_t cur)
 {
@@ -853,6 +862,13 @@ static void read_inputs(void)
         wr32(counter, rd32(counter) + 1);
     }
     uint8_t st = ng->in_status, mask = 0xFF;
+    /* The BIOS reads the inputs at every VBlank while it loads and shows its logo (sp-s2 $C11660 -> $C1850E): a
+       button held since then is no new press for the game. 2020 Super Baseball CD hangs in its menu when START
+       is new in the first frame. */
+    if (prev_in[0] == INPUTS_UNREAD) {
+        prev_in[0] = ng->in_p1; prev_in[1] = ng->in_p2;
+        RAM(BIOS_STATCURNT_RAW) = st;
+    }
     if (ngl_ftc1b) {
         st = ftc1b_read_inputs();
     } else {
@@ -899,6 +915,7 @@ static bool mvs_system_io_tail(bool native_cpu)
             if (f) {
                 if (ng->trace) port_log("HLE MVS: PLAYER_START flag=%d mode=%d credits=%02x (frame %llu)\n", f, mode,
                                         ngl_sram[SRAM_CREDITS], (unsigned long long)ng->frame);
+                player_start_args(native_cpu);
                 call_game(native_cpu, GAME_PLAYER_START, HLE_RET_PLAYER_START);
                 return true;
             }
@@ -1789,7 +1806,11 @@ static void instr_hook(unsigned int pc, bool native_cpu)
         return;
     case 0xC0044A:
         if (ngl_mvs) { if (!mvs_system_io(native_cpu)) do_rts(native_cpu); return; }
-        if (system_io()) { cpu_set_pc(native_cpu, GAME_PLAYER_START); return; } /* RTS goes to the caller */
+        if (system_io()) {   /* RTS goes to the caller */
+            player_start_args(native_cpu);
+            cpu_set_pc(native_cpu, GAME_PLAYER_START);
+            return;
+        }
         do_rts(native_cpu);
         return;
     case HLE_RET_COIN_SOUND:   /* arcade mode: back from COIN_SOUND, rest of SYSTEM_IO */
@@ -2083,6 +2104,7 @@ static void hle_boot_cart(bool reset_cpu, bool native_cpu)
 void hle_boot(void)
 {
     bool native_cpu = recomp_active();
+    prev_in[0] = prev_in[1] = INPUTS_UNREAD;
     if (ng->sys == SYS_AES) { hle_boot_cart(true, native_cpu); return; }
     memset(ng->ram, 0, sizeof ng->ram);
     bios_clear_sprites(native_cpu);

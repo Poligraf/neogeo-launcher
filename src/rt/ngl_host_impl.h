@@ -21,6 +21,7 @@ uint32_t *ngl_p_pc_hi;
 uint8_t **ngl_p_ram;
 uint8_t *ngl_p_code_page;
 int *ngl_p_verify, *ngl_p_cart;
+uint64_t *ngl_p_port_reads;
 
 uint8_t  bus_read8(uint32_t a) { return ngl_h->bus_read8(a); }
 uint16_t bus_read16(uint32_t a) { return ngl_h->bus_read16(a); }
@@ -47,6 +48,7 @@ NGL_EXPORT int ngl_bind(const ngl_host_t *h)
     ngl_p_pc_hi = h->pc_hi; ngl_p_ram = h->ram; ngl_p_code_page = h->code_page;
     ngl_p_verify = h->verify; ngl_p_cart = h->cart;
     ngl_p_callback_pages = h->callback_pages;
+    ngl_p_port_reads = h->port_reads;
     return 0;
 }
 
