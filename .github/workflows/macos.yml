@@ -12,7 +12,11 @@ permissions:
 
 jobs:
   macos:
-    runs-on: macos-26          # Apple Silicon
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [macos-15, macos-26]      # both Apple Silicon
+    runs-on: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
 
@@ -38,5 +42,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: NeoGeoLauncher-macOS-test
+          name: NeoGeoLauncher-macOS-test-${{ matrix.image }}
           path: build/NeoGeoLauncher-*-macos-*.zip
