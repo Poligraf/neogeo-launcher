@@ -81,6 +81,9 @@ std::string launcher_file()
 
 std::string browser_start()
 {
+#ifdef __APPLE__
+    return ngl::home_dir();   /* the program lies inside its application bundle */
+#endif
     auto dir = std::filesystem::u8path(launcher_file()).parent_path();
     return dir.empty() ? std::string(plat_exe_dir()) : dir.generic_u8string();
 }

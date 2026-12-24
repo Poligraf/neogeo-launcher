@@ -4,6 +4,11 @@ The version is kept in `VERSION`, raised for every release and shown in the libr
 `neogeo-launcher --version`. Release tags are `v<version>`; the AppImage is named
 `NeoGeoLauncher-<version>-x86_64.AppImage`.
 
+## Unreleased
+
+- The game settings of Samurai Shodown III (CD) and King of the Monsters 2 (CD) show their proper texts (#68).
+- Games without texts for their settings no longer show random characters there.
+
 ## 0.21 – 2026-12-23
 
 - The King of Fighters '96 to 2002 no longer stop during Yuri's Haoh Shoukou Ken (#64).
