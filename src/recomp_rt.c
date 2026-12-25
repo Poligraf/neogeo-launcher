@@ -518,6 +518,68 @@ static void accept_irq(void)
     }
 }
 
+#ifdef NGL_PANDORY
+/* Waiting loops. Games spend 20 to 40 % of the 68000's time (at a raised CPU SPEED up to 85 %) in
+ *     tst.b flag / bne back    or    bclr #n,flag / beq back
+ * until the VBlank interrupt changes the flag. Nothing can change it inside a time slice, so once a round has
+ * brought the CPU back to the same state, the other rounds of the slice only add their cycles. */
+static int idle_on = -1;                       /* NGL_IDLE=0: run every round */
+static uint64_t st_idle_cycles;
+
+static inline uint32_t code16(uint32_t a) { return (uint32_t)ngl_ram[a] << 8 | ngl_ram[a + 1]; }
+
+/* is there such a loop at pc, with an instruction that changes nothing now? pc = its first instruction */
+static bool idle_loop_at(uint32_t pc, uint32_t *branch)
+{
+    uint32_t op = code16(pc), ea = op & 0x3F, len = 2, bit = 0, addr;
+    bool clr = false;
+    if ((op & 0xFF00) == 0x4A00 && (op & 0xC0) != 0xC0) ;                                    /* tst */
+    else if ((op & 0xFFC0) == 0x0800 || (op & 0xFFC0) == 0x0880) {                           /* btst, bclr #n */
+        clr = (op & 0xFFC0) == 0x0880; bit = code16(pc + 2) & 7; len = 4;
+    } else return false;
+    if ((ea & 0x38) == 0x28) { addr = CPU.a[ea & 7] + (uint32_t)(int16_t)code16(pc + len); len += 2; }   /* d16(An) */
+    else if (ea == 0x38) { addr = (uint32_t)(int16_t)code16(pc + len); len += 2; }                       /* abs.w */
+    else if (ea == 0x39) { addr = code16(pc + len) << 16 | code16(pc + len + 2); len += 4; }             /* abs.l */
+    else return false;
+    addr &= 0xFFFFFF;
+    if (addr < WRAM_LO || addr >= WRAM_HI - 4) return false;                                 /* work RAM only */
+    if (clr && ((ngl_ram[addr] >> bit & 1) || ngl_code_page[addr >> 16])) return false;      /* it would write */
+    uint32_t br = code16(pc + len), to = pc + len + 2;
+    if ((br & 0xF000) != 0x6000 || (br & 0xF00) == 0x100 || (br & 0xFF) == 0xFF) return false;   /* bcc, not bsr */
+    to += (br & 0xFF) ? (uint32_t)(int8_t)br : (uint32_t)(int16_t)code16(pc + len + 2);
+    *branch = pc + len;
+    return to == pc;
+}
+
+static void idle_skip(uint32_t pc, int64_t target)
+{
+    if (idle_on < 0) { const char *e = getenv("NGL_IDLE"); idle_on = !(e && *e == '0'); }
+    if (!idle_on || !ngl_cart || pc < 0x400 || pc >= 0xFFFE0 || target - ng_cycles < 100) return;
+    uint32_t br, op = code16(pc), first = pc;
+    if ((op & 0xF000) == 0x6000)                /* stopped at the branch: the loop starts where it goes */
+        first = pc + 2 + ((op & 0xFF) ? (uint32_t)(int8_t)op : (uint32_t)(int16_t)code16(pc + 2));
+    if (first > pc || pc - first > 8 || (first & 1) || !idle_loop_at(first, &br) || (pc != first && pc != br)) return;
+    ng_cpu_t s0 = CPU;
+    int64_t c0 = ng_cycles; uint64_t i0 = ng_icount;
+    for (int k = 0; k < 4; k++) {               /* one round, run normally */
+        ng_func_t fn = lookup(CPU.pc);
+        if (!fn) return;
+        ng_next_event = ng_cycles + 1;
+        bad_dispatch_flag = 0;
+        fn();
+        ng_pc_hi = CPU.pc & 0xFF000000u;
+        CPU.pc &= 0xFFFFFF;
+        if (bad_dispatch_flag || ng_cycles >= target) return;
+        if (CPU.pc != pc) continue;
+        if (memcmp(&s0, &CPU, sizeof s0)) return;
+        int64_t round = ng_cycles - c0, n = (target - 1 - ng_cycles) / round;
+        ng_cycles += n * round; ng_icount += (uint64_t)n * (ng_icount - i0);
+        st_idle_cycles += (uint64_t)(n * round); st_native_cycles += (uint64_t)(n * round);
+        return;
+    }
+}
+#endif
+
 /* run up to cycle pos of the current line (recomp_line_begin starts a line); the line may be split at events
    (raster timer), which the interpreter splits at the same points. ngl_seg_break ends the run after the
    current instruction (a timer write changed the next event). */
@@ -623,6 +685,14 @@ int recomp_run_to(int pos)
             st_native_calls++; st_native_cycles += (uint64_t)mcyc;
             continue;
         }
+#ifdef NGL_PANDORY
+        if (fn) {
+            idle_skip(pc, target);
+            if (ng_cycles >= target) { CPU.pc |= ng_pc_hi; break; }
+            pc = CPU.pc;
+            fn = lookup(pc);
+        }
+#endif
         if (fn) {
             int64_t c0 = ng_cycles;
             ng_next_event = target;
@@ -719,6 +789,9 @@ void recomp_stats(void)
         if (cd_n[k] > 0) port_log("verify: cycle difference block %06x: %llu times, Musashi-native = %d\n", cd_pc[k], (unsigned long long)cd_n[k], cd_d[k]);
     if (!enabled && !profile) return;
     double tot = (double)(st_native_cycles + st_fallback_cycles);
+#ifdef NGL_PANDORY
+    if (tot > 0) port_log("recomp: %.1f%% of cycles were waiting loops, skipped\n", 100.0 * (double)st_idle_cycles / tot);
+#endif
     port_log("recomp: %llu native calls, %llu interpreter sections, %.2f%% of cycles native, %d fallback addresses\n",
              (unsigned long long)st_native_calls, (unsigned long long)st_fallback_slices,
              tot > 0 ? 100.0 * (double)st_native_cycles / tot : 0.0, nmiss);
