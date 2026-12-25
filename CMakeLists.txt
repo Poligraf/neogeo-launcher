@@ -4,15 +4,28 @@ file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/VERSION NGL_VERSION LIMIT_COUNT 1)
 project(neogeo_launcher VERSION ${NGL_VERSION} LANGUAGES C CXX)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/VERSION)
 # no build-machine paths in the binaries (__FILE__ in asserts, debug info)
-add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}=. -ffile-prefix-map=${CMAKE_BINARY_DIR}=.)
+option(NGL_PANDORY "build for the Pandory DX (ports/pandory)" OFF)
+if(NOT NGL_PANDORY)   # GCC 6.3 does not have the option; ports/pandory/build.sh strips the binary
+  add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}=. -ffile-prefix-map=${CMAKE_BINARY_DIR}=.)
+endif()
 set(CMAKE_C_STANDARD 11)
-set(CMAKE_CXX_STANDARD 17)
+if(NGL_PANDORY)
+  set(CMAKE_CXX_STANDARD 14)   # the newest GCC 6.3 has; ports/pandory/compat.h adds what is missing
+else()
+  set(CMAKE_CXX_STANDARD 17)
+endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(SDL2 REQUIRED sdl2)
+if(NGL_PANDORY)
+  if(NOT SDL2_INCLUDE_DIRS OR NOT SDL2_LIBRARIES)
+    message(FATAL_ERROR "use ports/pandory/build.sh: it passes the SDL 2.0.7 headers and the device's library")
+  endif()
+else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(SDL2 REQUIRED sdl2)
+endif()
 
 # --- Musashi: m68kops.c/h are generated from m68k_in.c -------------------
 set(MUSASHI ${CMAKE_SOURCE_DIR}/third_party/musashi)
@@ -59,13 +72,18 @@ add_subdirectory(third_party/libchdr EXCLUDE_FROM_ALL)
 
 # --- Dear ImGui (MIT): library frontend --------------------------------------
 set(IMGUI ${CMAKE_SOURCE_DIR}/third_party/imgui)
+if(NOT NGL_PANDORY)
 add_library(imgui STATIC ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp
   ${IMGUI}/imgui_widgets.cpp ${IMGUI}/backends/imgui_impl_sdl2.cpp ${IMGUI}/backends/imgui_impl_sdlrenderer2.cpp
   ${IMGUI}/backends/imgui_impl_opengl3.cpp)
 target_include_directories(imgui PUBLIC ${IMGUI} ${IMGUI}/backends ${SDL2_INCLUDE_DIRS})
 target_compile_options(imgui PRIVATE -w)
+endif()
 
 # --- Port ------------------------------------------------------------------
+if(NGL_PANDORY)
+  include(ports/pandory/pandory.cmake)
+else()
 add_executable(neogeo-launcher
   src/main.c src/bus68k.c src/hle_bios.c src/video.c src/disc.c src/cart.c src/cart_prot.c src/sound.cpp
   src/recomp_rt.c src/savestate.c src/gui.cpp src/settings.cpp src/neoui.cpp src/controls_ui.cpp src/present.cpp
@@ -81,6 +99,7 @@ if(WIN32)
   target_link_options(neogeo-launcher PRIVATE -mwindows -static)   # only SDL2.dll and system DLLs stay dynamic
 else()
   target_link_libraries(neogeo-launcher PRIVATE musashi ymfm chdr-static miniz imgui OpenGL::GL ${CMAKE_DL_LIBS} ${SDL2_LIBRARIES} m)
+endif()
 endif()
 target_compile_options(neogeo-launcher PRIVATE -Wall -Wno-unused-function)
 # Generated game libraries access runtime symbols (ng_cpu, bus_read*, ...)

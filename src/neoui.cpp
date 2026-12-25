@@ -195,6 +195,24 @@ bool Menu::key_event(const SDL_Event *e)
     }
     if (e->type != SDL_KEYDOWN) return false;
     bool rep = e->key.repeat != 0;
+#ifdef NGL_PANDORY
+    /* the cabinet (player 1 / player 2): A/K choose, B/L and Select back, C/M and D/N page keys (X, Y),
+       E/O and F/P page up and down, 1/2 Start; PageUp, PageDown, Home, End are player 2's joystick */
+    switch (e->key.keysym.scancode) {
+    case SDL_SCANCODE_PAGEUP: input(K_UP); return true;
+    case SDL_SCANCODE_PAGEDOWN: input(K_DOWN); return true;
+    case SDL_SCANCODE_HOME: input(K_LEFT); return true;
+    case SDL_SCANCODE_END: input(K_RIGHT); return true;
+    case SDL_SCANCODE_A: case SDL_SCANCODE_K: if (!rep) input(K_OK); return true;
+    case SDL_SCANCODE_B: case SDL_SCANCODE_L: case SDL_SCANCODE_I: case SDL_SCANCODE_9: if (!rep) input(K_BACK); return true;
+    case SDL_SCANCODE_C: case SDL_SCANCODE_M: if (!rep) input(K_X); return true;
+    case SDL_SCANCODE_D: case SDL_SCANCODE_N: if (!rep) input(K_Y); return true;
+    case SDL_SCANCODE_E: case SDL_SCANCODE_O: if (!rep) input(K_PGUP); return true;
+    case SDL_SCANCODE_F: case SDL_SCANCODE_P: if (!rep) input(K_PGDN); return true;
+    case SDL_SCANCODE_1: case SDL_SCANCODE_2: if (!rep) input(K_START); return true;
+    default: break;
+    }
+#endif
     switch (e->key.keysym.scancode) {
     case SDL_SCANCODE_UP: input(K_UP); return true;
     case SDL_SCANCODE_DOWN: input(K_DOWN); return true;
@@ -261,6 +279,9 @@ float pixel_scale(int text_size, ImVec2 ref)
 {
     /* the largest integer scale that keeps a virtual screen of 360x270 (large), 480x360 (medium) or 600x450
        (small) inside the area. 1080p: 4/3/2, 1440p: 5/4/3, 2160p: 8/6/4 */
+#ifdef NGL_PANDORY
+    if (ref.y <= 600) return text_size <= 0 ? 1.0f : 2.0f;   /* 640x480: 8 px text is small on a cabinet */
+#endif
     static const float vh[] = { 450.0f, 360.0f, 270.0f };
     float h0 = vh[std::clamp(text_size, 0, 2)], w0 = h0 * 4 / 3;
     return std::max(1.0f, std::floor(std::min(ref.y / h0, ref.x / w0)));

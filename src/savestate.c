@@ -118,6 +118,10 @@ static void make_parent_dirs(const char *path)
 /* the whole machine, in a fixed order */
 static void machine_state(ngstate_t *s)
 {
+    sound_sync();
+#ifdef NGL_PANDORY
+    video_sync();   /* the picture in the state must be the finished one */
+#endif
     st_check(s, (uint32_t)sizeof(NGCD));
     st_check(s, (uint32_t)sizeof(ng_cpu_t));
     st_check(s, m68k_context_size());
@@ -187,6 +191,9 @@ static void machine_state(ngstate_t *s)
     recomp_state(s);
     hle_state_tail(s);   /* optional tail (0.15): BIOS eye-catcher */
     sound_state_tail(s); /* optional tail (0.16): Z80 NMI gate */
+#ifdef NGL_PANDORY
+    if (!s->saving) video_resync();   /* the render thread's copy of VRAM and palette follows the loaded one */
+#endif
 }
 
 static bool write_file(const char *path, const FileHeader *h, const void *data, size_t n)

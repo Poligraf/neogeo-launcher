@@ -160,6 +160,10 @@ void video_render_line(int vpos, uint32_t *fb);
 uint16_t video_lspc_read(uint32_t a);
 void video_lspc_write(uint32_t a, uint16_t v);
 void video_end_frame(void);
+#ifdef NGL_PANDORY
+void video_sync(void);                     /* wait for the render thread */
+void video_resync(void);                   /* VRAM/palette replaced as a whole (state load) */
+#endif
 uint32_t video_color(uint16_t c);
 
 /* disc.c */
@@ -208,6 +212,7 @@ bool hle_load_bios_data(const char *path); /* NULL/invalid -> generate tables */
 /* sound.cpp */
 void sound_init(void);
 void sound_reset_z80(void);
+void sound_sync(void);                 /* wait until the sound thread has caught up (no-op without it) */
 void sound_run_line(void);              /* one raster line of Z80 + YM */
 void sound_write_cmd(uint8_t cmd);
 void sound_write_cmd_at(uint8_t cmd, int pos68k);   /* 68000 write: reaches the Z80 at that point of the line */

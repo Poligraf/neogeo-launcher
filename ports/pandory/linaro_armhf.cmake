@@ -1,0 +1,15 @@
+# Linaro GCC 6.3.1 for the Pandory DX (glibc 2.26 or older).
+set(CMAKE_SYSTEM_NAME Linux)
+set(CMAKE_SYSTEM_PROCESSOR arm)
+set(TC $ENV{PANDORY_TOOLCHAIN}/bin/arm-linux-gnueabihf-)
+set(CMAKE_C_COMPILER ${TC}gcc)
+set(CMAKE_CXX_COMPILER ${TC}g++)
+set(ARCH "-mcpu=cortex-a7 -mfpu=neon-vfpv4 -mfloat-abi=hard -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE")
+set(CMAKE_C_FLAGS_INIT "${ARCH}")
+set(CMAKE_CXX_FLAGS_INIT "${ARCH}")
+set(CMAKE_C_FLAGS_RELEASE "-O3 -DNDEBUG")
+set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG")
+# the device's libraries need others of the device; leave those to its loader
+set(CMAKE_EXE_LINKER_FLAGS_INIT "-static-libstdc++ -static-libgcc -Wl,-rpath-link,$ENV{PANDORY_LIBS} -Wl,--allow-shlib-undefined")
+set(CMAKE_TRY_COMPILE_PLATFORM_VARIABLES CMAKE_C_FLAGS_INIT)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)

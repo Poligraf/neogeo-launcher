@@ -31,6 +31,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <chrono>
 #include <vector>
 
 #include <dirent.h>
@@ -246,6 +247,9 @@ std::string run_print_id(const std::string &path)
 /* finds the ids of all games without one (neogeo-launcher <game> --print-id, four at a time). Asked again while
    it runs (a ROM folder was added meanwhile), it takes the new games afterwards instead of dropping the call. */
 std::atomic<bool> g_id_again{false};
+#ifdef NGL_PANDORY
+std::atomic<bool> g_playing{false};   /* no ROM loading beside a running game: 256 MB */
+#endif
 void start_id_worker()
 {
     if (g_id_busy.exchange(true)) { g_id_again = true; return; }
@@ -264,6 +268,9 @@ void start_id_worker()
                 for (;;) {
                     size_t i;
                     { std::lock_guard<std::mutex> lk(qm); if (next >= todo.size()) return; i = next++; }
+#ifdef NGL_PANDORY
+                    while (g_playing) std::this_thread::sleep_for(std::chrono::milliseconds(500));
+#endif
                     std::string id = run_print_id(todo[i].second);
                     std::lock_guard<std::mutex> lk(g_mx);
                     if (!id.empty()) {
@@ -274,8 +281,12 @@ void start_id_worker()
                     g_id_todo--;
                 }
             };
+#ifdef NGL_PANDORY
+            work();                          /* one ROM set in memory at a time */
+#else
             std::thread t[4] = { std::thread(work), std::thread(work), std::thread(work), std::thread(work) };
             for (auto &x : t) x.join();
+#endif
             { std::lock_guard<std::mutex> lk(g_mx); save_idcache(); }
         } while (g_id_again.exchange(false));
         g_id_busy = false;
@@ -676,6 +687,7 @@ void settings_page()
         rows.push_back(neoui::choice("FREE PLAY (ARCADE)", { "OFF", "ON" }, []() { return g_cfg.free_play ? 1 : 0; },
                                      [](int v) { g_cfg.free_play = v != 0; save_settings(); },
                                      "on: START begins a game; off: insert coins first (COIN, or SELECT)"));
+#ifndef NGL_PANDORY
         rows.push_back(neoui::number("WINDOW SCALE", []() { return std::to_string(g_cfg.scale) + "X"; },
                                      [](int d) { g_cfg.scale = std::clamp(g_cfg.scale + d, 1, 8); save_settings(); }));
         rows.push_back(neoui::choice("START FULLSCREEN", { "OFF", "ON" }, []() { return g_cfg.fullscreen ? 1 : 0; },
@@ -683,6 +695,7 @@ void settings_page()
                                          g_cfg.fullscreen = v != 0; save_settings();
                                          SDL_SetWindowFullscreen(g_win, g_cfg.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
                                      }, "library and games; also in the in-game menu"));
+#endif
         rows.push_back(neoui::page_row("CONTROLS", []() {
             controls::open(ui, g_cfg.input, []() { save_settings(); }, [](int p) {
                 return p < (int)g_pads.size() ? std::string(SDL_GameControllerName(g_pads[(size_t)p]) ?: "GAMEPAD") : std::string();
@@ -691,6 +704,7 @@ void settings_page()
         rows.push_back(neoui::choice("TEXT SIZE", { "SMALL", "MEDIUM", "LARGE" }, []() { return g_cfg.text_size; },
                                      [](int v) { g_cfg.text_size = v; save_settings(); },
                                      "size of the library text; smaller fits more games and longer titles"));
+#ifndef NGL_PANDORY
         rows.push_back(neoui::page_row("MY PRESETS FOLDER", []() {
             size_t depth = ui.pages.size();
             std::string start = exists(g_cfg.shader_dir) ? g_cfg.shader_dir : ngl::home_dir();
@@ -701,6 +715,7 @@ void settings_page()
            []() { std::string d = g_cfg.shader_dir; return d.empty() ? std::string("NONE") : upper(d.substr(d.rfind('/') + 1)); }));
         if (!g_cfg.shader_dir.empty())
             rows.push_back(neoui::action("CLEAR MY PRESETS FOLDER", []() { g_cfg.shader_dir.clear(); save_settings(); }));
+#endif
         return rows;
     });
 }
@@ -710,15 +725,17 @@ void main_menu_page()
     ui.push("MAIN MENU", []() {
         std::vector<Row> rows;
         rows.push_back(neoui::action("BACK TO THE GAMES", []() { ui.pop(); }));
+#ifndef NGL_PANDORY
         rows.push_back(neoui::action("TRANSLATE ALL GAMES", []() {
             std::vector<std::string> paths;
             { std::lock_guard<std::mutex> lk(g_mx); for (auto &g : g_games) if (!g.dup && (g.status == Status::Interpreter || g.status == Status::Unknown || g.status == Status::Failed)) paths.push_back(g.path); }
             for (auto &p : paths) enqueue(p);
             ui.say(std::to_string(paths.size()) + " GAMES QUEUED");
         }, "every game without a native library, one at a time"));
+#endif
         rows.push_back(neoui::page_row("SETTINGS", []() { settings_page(); }));
         rows.push_back(neoui::action("RESCAN FOLDERS", []() { rescan(); refresh_meta(); start_id_worker(); ui.say("FOLDERS SCANNED"); }));
-        rows.push_back(neoui::action("QUIT LAUNCHER", []() { g_quit = true; }, "running translations continue in the background"));
+        rows.push_back(neoui::action("QUIT LAUNCHER", []() { g_quit = true; }, "back to the cabinet's menu"));
         return rows;
     }, [](int key, int) { if (key == neoui::K_START) { ui.pop(); return true; } return false; });
 }
@@ -815,7 +832,8 @@ void game_options_page(const std::string &path)
             save_game_settings(gg, gs);
             std::lock_guard<std::mutex> lk(g_mx);
             for (auto &x : g_games) if (x.path == path) x.favourite = gs.favourite;
-        }, "favourites have their own filter (X) and a * in the list"));
+        }, "favourites have their own filter and a * in the list"));
+#ifndef NGL_PANDORY
         if (g.status == Status::Interpreter || g.status == Status::Unknown || g.status == Status::Failed)
             rows.push_back(neoui::action(g.status == Status::Failed ? "TRANSLATE AGAIN" : "TRANSLATE NOW",
                                          [path]() { enqueue(path); ui.say("QUEUED"); },
@@ -831,6 +849,7 @@ void game_options_page(const std::string &path)
                 g_queue.erase(std::remove(g_queue.begin(), g_queue.end(), path), g_queue.end());
             }));
         if (path == g_job_path) rows.push_back(neoui::action("CANCEL TRANSLATION", []() { cancel_job(); ui.say("CANCELLED"); }));
+#endif
         rows.push_back(neoui::action("PLAY IN INTERPRETER", [path]() { play(path, true); }, "reference mode without translated code"));
         rows.push_back(neoui::header("INFO"));
         Row st = neoui::info("STATUS", status_text(g.status));
@@ -869,8 +888,16 @@ void games_page()
         if (v.empty()) {
             if (g_filter == F_FAVOURITES) {
                 rows.push_back(neoui::header("NO FAVOURITES YET"));
+                #ifdef NGL_PANDORY
+                rows.push_back(neoui::info("MARK ONE WITH", "D: OPTIONS > FAVOURITE"));
+#else
                 rows.push_back(neoui::info("MARK ONE WITH", "Y: OPTIONS > FAVOURITE"));
-            } else if (g_filter == F_RECENT) rows.push_back(neoui::header("NO GAME PLAYED YET"));
+#endif
+            }
+#ifdef NGL_PANDORY
+            else if (g_filter == F_ALL) rows.push_back(neoui::header("PUT GAMES IN THE ROMS FOLDER"));
+#endif
+            else if (g_filter == F_RECENT) rows.push_back(neoui::header("NO GAME PLAYED YET"));
             else rows.push_back(neoui::header("NO GAMES FOR THIS FILTER"));
         }
         for (int i : v) {
@@ -920,7 +947,12 @@ void games_page()
         case neoui::K_BACK: main_menu_page(); return true;
         default: return false;
         }
-    }, "A:PLAY Y/>:OPTIONS X:FILTER LB/RB:LETTER", []() {
+    },
+#ifdef NGL_PANDORY
+    "A:PLAY D:OPTIONS C:FILTER 1:MENU", []() {
+#else
+    "A:PLAY Y/>:OPTIONS X:FILTER LB/RB:LETTER", []() {
+#endif
         std::vector<int> v = visible_games();
         return std::string(filter_names[g_filter]) + " " + std::to_string(v.size());
     });
@@ -957,12 +989,58 @@ void draw_ui()
     ui.draw(dl, vp->Pos, vp->Size, st);
 }
 
+#ifdef NGL_PANDORY
+Game g_pending;
+bool g_pending_interp = false;
+
+/* The display (KMSDRM) belongs to one program at a time: the library closes its window and SDL, runs the
+   game, and opens them again. */
+bool open_screen(SDL_Window *&win, SDL_Renderer *&ren)
+{
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER | SDL_INIT_GAMECONTROLLER) != 0) {
+        fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+        return false;
+    }
+    win = SDL_CreateWindow("Neo Geo Launcher", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 640, 480,
+                           SDL_WINDOW_FULLSCREEN_DESKTOP);
+    if (!win) { fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); return false; }
+    g_win = win;
+    ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_ACCELERATED);
+    if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
+    if (!ren) { fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError()); return false; }
+    ImGui::CreateContext();
+    neoui::load_font(plat_exe_dir());
+    ImGui_ImplSDL2_InitForSDLRenderer(win, ren);
+    ImGui_ImplSDLRenderer2_Init(ren);
+    SDL_ShowCursor(SDL_DISABLE);
+    return true;
+}
+
+void close_screen(SDL_Window *win, SDL_Renderer *ren)
+{
+    for (auto *c : g_pads) SDL_GameControllerClose(c);
+    g_pads.clear();
+    ImGui_ImplSDLRenderer2_Shutdown();
+    ImGui_ImplSDL2_Shutdown();
+    ImGui::DestroyContext();
+    SDL_DestroyRenderer(ren);
+    SDL_DestroyWindow(win);
+    g_win = nullptr;
+    SDL_Quit();
+}
+#endif
+
 void play(const std::string &path, bool interpreter)
 {
     Game g = game_copy(path);
     if (g.path.empty()) return;
+#ifdef NGL_PANDORY
+    g_pending = g;                   /* started by gui_main, once the screen is given back */
+    g_pending_interp = interpreter;
+#else
     launch(g, interpreter);
     SDL_HideWindow(g_win);
+#endif
 }
 
 } // namespace
@@ -994,12 +1072,22 @@ int gui_main(const char *argv0)
     /* Wayland compositors may ignore the creation flag: set it again once the window exists */
     if (g_cfg.fullscreen) SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_PRESENTVSYNC | SDL_RENDERER_ACCELERATED);
+#ifdef NGL_PANDORY
+    if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
+#endif
     if (!ren) { fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError()); return 1; }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
+#ifdef NGL_PANDORY
+    SDL_ShowCursor(SDL_DISABLE);
+    {
+        SDL_RendererInfo info;
+        if (SDL_GetRendererInfo(ren, &info) == 0) fprintf(stderr, "library Renderer: %s\n", info.name);
+    }
+#endif
     neoui::load_font(plat_exe_dir());
     ImGui_ImplSDL2_InitForSDLRenderer(win, ren);
     ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;   /* the pointer is ours (hidden in fullscreen) */
@@ -1042,6 +1130,26 @@ int gui_main(const char *argv0)
             int want = (SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN_DESKTOP) ? SDL_DISABLE : SDL_ENABLE;
             if (want != shown) { SDL_ShowCursor(want); shown = want; }
         }
+#ifdef NGL_PANDORY
+        if (!g_pending.path.empty()) {
+            close_screen(win, ren);
+            g_playing = true;
+            fprintf(stderr, "library: starting %s%s\n", g_pending.path.c_str(), g_pending_interp ? " (interpreter)" : "");
+            launch(g_pending, g_pending_interp);
+            g_pending = Game();
+            int code = -1;
+            if (g_game) { plat_wait(g_game, &code); plat_free(g_game); g_game = nullptr; }
+            g_playing = false;
+            fprintf(stderr, "library: the game ended, exit code %d (-1: killed by a signal)\n", code);
+            if (!open_screen(win, ren)) return 1;
+            if (code == 10) { done = true; continue; }
+            load_settings();
+            refresh_meta();
+            ui.ignore_held();
+            if (code != 0) ui.say("THE GAME ENDED WITH AN ERROR: SEE THE LOG", 8000);
+            last_status = 0;
+        }
+#endif
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_QUIT) done = true;
             else if (e.type == SDL_CONTROLLERDEVICEADDED) {
@@ -1098,7 +1206,9 @@ int gui_main(const char *argv0)
         ImGui::NewFrame();
         draw_ui();
         ImGui::Render();
+#ifndef NGL_PANDORY
         SDL_RenderSetScale(ren, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
+#endif
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 255);
         SDL_RenderClear(ren);
         ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), ren);

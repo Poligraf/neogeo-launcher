@@ -1,0 +1,79 @@
+; Z80 program of the test cartridge: command 4..7 plays a square wave note and an ADPCM-A sample.
+        org 0
+        di
+        ld sp,0fffch
+        im 1
+        jp start
+        ds 38h-$,0
+        ei
+        reti
+        ds 66h-$,0
+        push af
+        in a,(0)
+        ld (0f800h),a
+        out (0ch),a
+        pop af
+        retn
+start:  out (8),a
+        xor a
+        ld (0f800h),a
+wait:   ld a,(0f800h)
+        cp 4
+        jr c,wait
+        ld b,a
+        xor a
+        ld (0f800h),a
+        ld d,0          ; SSG tone A period
+        ld e,b
+        sla e
+        sla e
+        sla e
+        sla e
+        call regA
+        ld d,1
+        ld e,1
+        call regA
+        ld d,7
+        ld e,3eh
+        call regA
+        ld d,8
+        ld e,0ch
+        call regA
+        ld d,1          ; ADPCM-A total level
+        ld e,3fh
+        call regB
+        ld d,8
+        ld e,0dfh
+        call regB
+        ld d,10h        ; start address 0
+        ld e,0
+        call regB
+        ld d,18h
+        ld e,0
+        call regB
+        ld d,20h        ; end address
+        ld e,20h
+        call regB
+        ld d,28h
+        ld e,0
+        call regB
+        ld d,0
+        ld e,1
+        call regB
+        jr wait
+regA:   ld a,d
+        out (4),a
+        call pause
+        ld a,e
+        out (5),a
+        jr pause
+regB:   ld a,d
+        out (6),a
+        call pause
+        ld a,e
+        out (7),a
+pause:  push bc
+        ld b,10
+p1:     djnz p1
+        pop bc
+        ret

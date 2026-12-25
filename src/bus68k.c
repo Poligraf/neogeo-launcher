@@ -134,6 +134,7 @@ uint8_t bus_read8(uint32_t a)
         if (!(a & 1)) return (uint8_t)~ng->in_p1;
         return ngl_mvs && (a & 0xFF) == 0x01 && ngl_free_play ? 0xBF : 0xFF;
     case 0x32:   /* REG_STATUS_A: coin slots 1/2 (active low, arcade mode), service, RTC bits 0 */
+        if (!(a & 1)) sound_sync();   /* the reply comes from the Z80, which may run on its own thread */
         return (a & 1) ? (uint8_t)(ngl_mvs ? 0x3F & ~(ngl_in_coin & 3) : 0x3F) : ng->sound_reply;
     case 0x34: return (a & 1) ? 0xFF : (uint8_t)~ng->in_p2;
     case 0x38: /* bit 7 0 home system / 1 MVS, bit 4/5=0 card inserted, bit 6 write protection off */

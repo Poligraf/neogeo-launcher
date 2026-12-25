@@ -11,6 +11,16 @@ extern "C" {
 #include <vector>
 #include <cstring>
 #include <cmath>
+#ifdef NGL_PANDORY
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <atomic>
+#include <sched.h>
+#include <pthread.h>
+#include <unistd.h>
+#include "device.h"
+#endif
 
 static const int OUT_RATE = 44100;
 
@@ -43,6 +53,11 @@ static bool nmi_enabled;   /* NEO-ZMC/Z80 NMI gate: OUT $08 enables, OUT $18 dis
                               is off stays pending and raises the NMI once the driver enables it */
 unsigned long snd_stat_cmd, snd_stat_ymw, snd_stat_nmi_ack;
 
+#ifdef NGL_PANDORY
+static bool w_on;                          /* the sound thread runs (cartridge systems) */
+static void w_job(int type, uint8_t cmd);  /* queue a reset / a command for it */
+static void w_start(void);
+#endif
 static uint32_t ym_rate;
 static int ym_div = 144;            /* YM cycles per sample */
 static double ym_acc;                 /* YM clocks since the last sample (whole numbers) */
@@ -65,10 +80,17 @@ extern "C" void sound_init(void)
     ym_div = (int)(YM_CLOCK / ym_rate + 0.5);
     out_ring.assign(OUT_RATE, 0);
     pins = z80_init(&z80);
+#ifdef NGL_PANDORY
+    if (!w_on) w_start();
+#endif
 }
 
 extern "C" void sound_reset_z80(void)
 {
+#ifdef NGL_PANDORY
+    if (w_on && ng->sys == SYS_AES) { w_job(1, 0); return; }
+    sound_sync();
+#endif
     ng->z80_bank[0] = 0x1E; ng->z80_bank[1] = 0x0E; ng->z80_bank[2] = 0x06; ng->z80_bank[3] = 0x02;   /* linear initial mapping */
     pins = z80_reset(&z80);
     nmi_pending = false;
@@ -79,14 +101,15 @@ extern "C" void sound_reset_z80(void)
 /* 68000 writes of the current line, delivered at their Z80 cycle (68000 cycle / 3) while the Z80 runs the line
    afterwards: two commands written a few hundred cycles apart keep that distance (Windjammers sends a prefix
    and the effect 858 68000 cycles later and its NMI handler must have finished the first one). */
-static struct { int at; uint8_t cmd; } cmdq[16];
+typedef struct { int at; uint8_t cmd; } cmdent_t;
+static cmdent_t cmdq[16];
 static int ncmdq;
 
 extern "C" void sound_write_cmd_at(uint8_t cmd, int pos68k)
 {
     if (ng->trace) port_log("snd cmd %02x (frame %llu line %d cycle %d)\n", cmd, (unsigned long long)ng->frame, ng->vpos, pos68k);
     snd_stat_cmd++;
-    if (ncmdq == 16) { ng->sound_cmd = cmdq[0].cmd; nmi_pending = true; memmove(cmdq, cmdq + 1, sizeof cmdq[0] * 15); ncmdq--; }
+    if (ncmdq == 16) { sound_sync(); ng->sound_cmd = cmdq[0].cmd; nmi_pending = true; memmove(cmdq, cmdq + 1, sizeof cmdq[0] * 15); ncmdq--; }
     int at = pos68k / 3;
     cmdq[ncmdq].at = at < 0 ? 0 : at > Z80_CYC_PER_LINE - 1 ? Z80_CYC_PER_LINE - 1 : at;
     cmdq[ncmdq].cmd = cmd;
@@ -96,6 +119,10 @@ extern "C" void sound_write_cmd_at(uint8_t cmd, int pos68k)
 /* BIOS HLE (no cycle position): at once */
 extern "C" void sound_write_cmd(uint8_t cmd)
 {
+#ifdef NGL_PANDORY
+    if (w_on && ng->sys == SYS_AES) { w_job(2, cmd); return; }
+    sound_sync();
+#endif
     ng->sound_cmd = cmd;
     snd_stat_cmd++;
     if (ng->trace) port_log("snd cmd %02x (frame %llu line %d)\n", cmd, (unsigned long long)ng->frame, ng->vpos);
@@ -177,12 +204,13 @@ static inline void ym_clock2(void)
     }
 }
 
-extern "C" void sound_run_line(void)
+/* one raster line of Z80 + YM for the given commands; zreset = the Z80 is held in reset */
+static void run_line_impl(const cmdent_t *cq, int ncq, bool zreset)
 {
-    if (!ng->z80_reset) {
+    if (!zreset) {
         int qi = 0;
         for (int c = 0; c < Z80_CYC_PER_LINE; c++) {
-            while (qi < ncmdq && cmdq[qi].at <= c) { ng->sound_cmd = cmdq[qi].cmd; nmi_pending = true; qi++; }
+            while (qi < ncq && cq[qi].at <= c) { ng->sound_cmd = cq[qi].cmd; nmi_pending = true; qi++; }
             if (nmi_pending && nmi_enabled) pins |= Z80_NMI; else pins &= ~Z80_NMI;
             if (ymif.irq) pins |= Z80_INT; else pins &= ~Z80_INT;
             pins = z80_tick(&z80, pins);
@@ -202,14 +230,139 @@ extern "C" void sound_run_line(void)
                 else if (pins & Z80_WR) { io_write(port, Z80_GET_DATA(pins)); }
             }
         }
-        for (; qi < ncmdq; qi++) { ng->sound_cmd = cmdq[qi].cmd; nmi_pending = true; }
+        for (; qi < ncq; qi++) { ng->sound_cmd = cq[qi].cmd; nmi_pending = true; }
         /* NMI is edge-triggered: release the pin after acceptance */
         if (!(nmi_pending && nmi_enabled)) pins &= ~Z80_NMI;
     }
-    else for (int qi = 0; qi < ncmdq; qi++) { ng->sound_cmd = cmdq[qi].cmd; nmi_pending = true; }
+    else for (int qi = 0; qi < ncq; qi++) { ng->sound_cmd = cq[qi].cmd; nmi_pending = true; }
+    if (zreset) for (int c = 0; c < Z80_CYC_PER_LINE; c++) ym_clock2();   /* the YM runs on while the Z80
+                                                                             is held in reset */
+}
+
+#ifdef NGL_PANDORY
+/* Sound thread (cartridge systems): the Z80 and the YM2610 run on a second core, one job per raster line, in
+   order and with the same inputs as in the serial code, so the result is the same. The 68000 side waits for it
+   only where it can see the result: reading the reply port, the end of the frame, state save/load. */
+enum { J_LINE, J_RESET, J_CMD };
+typedef struct { uint8_t type, n, zres, cmd; cmdent_t q[16]; } job_t;
+#define JOBS 1024
+static job_t jobs[JOBS];
+static std::atomic<unsigned> j_head, j_tail;      /* head: written by the 68000 side, tail: by the worker */
+static std::atomic<bool> w_sleep, w_quit;
+static std::mutex w_mx;
+static std::condition_variable w_cv;
+static pthread_t w_thr; static bool w_joinable;
+static void do_job(const job_t &j)
+{
+    if (j.type == J_LINE) run_line_impl(j.q, j.n, j.zres);
+    else if (j.type == J_RESET) {
+        ng->z80_bank[0] = 0x1E; ng->z80_bank[1] = 0x0E; ng->z80_bank[2] = 0x06; ng->z80_bank[3] = 0x02;
+        pins = z80_reset(&z80); nmi_pending = false; nmi_enabled = false; ng->sound_reply = 0;
+    } else { ng->sound_cmd = j.cmd; snd_stat_cmd++; nmi_pending = true; }
+}
+
+static void worker(void)
+{
+    {   /* this thread has core 1 to itself (the render threads have 2 and 3, the rest of the program core 0); NGL_PIN=0 turns it off */
+        const char *pin = getenv("NGL_PIN");
+        if (!(pin && *pin == '0') && sysconf(_SC_NPROCESSORS_ONLN) >= 4) {
+            cpu_set_t cs; CPU_ZERO(&cs); CPU_SET(1, &cs);
+            pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+        }
+    }
+    for (;;) {
+        unsigned t = j_tail.load(std::memory_order_relaxed);
+        if (t != j_head.load(std::memory_order_acquire)) {
+            if (ngp_profiling) {
+                double t0 = ngp_now_ms();
+                do_job(jobs[t % JOBS]);
+                ngp_thr_us[NGP_TH_SOUND] += (unsigned)((ngp_now_ms() - t0) * 1000.0);
+            } else do_job(jobs[t % JOBS]);
+            j_tail.store(t + 1, std::memory_order_release);
+            continue;
+        }
+        if (w_quit.load()) return;
+        std::unique_lock<std::mutex> lk(w_mx);
+        w_sleep.store(true);
+        w_cv.wait(lk, [&] { return j_head.load(std::memory_order_acquire) != t || w_quit.load(); });
+        w_sleep.store(false);
+    }
+}
+
+static void w_wake(void) { std::lock_guard<std::mutex> lk(w_mx); w_cv.notify_one(); }
+
+static job_t *w_slot(void)
+{
+    unsigned h = j_head.load(std::memory_order_relaxed);
+    while (h - j_tail.load(std::memory_order_acquire) >= JOBS) { w_wake(); sched_yield(); }
+    return &jobs[h % JOBS];
+}
+static void w_job(int type, uint8_t cmd)
+{
+    job_t *j = w_slot();
+    j->type = (uint8_t)type; j->cmd = cmd; j->n = 0; j->zres = 0;
+    unsigned h = j_head.load(std::memory_order_relaxed) + 1;
+    j_head.store(h, std::memory_order_release);
+    if (w_sleep.load() && h - j_tail.load(std::memory_order_acquire) >= 8) w_wake();
+}
+static void w_push(void)
+{
+    unsigned h = j_head.load(std::memory_order_relaxed) + 1;
+    j_head.store(h, std::memory_order_release);
+    if (w_sleep.load() && h - j_tail.load(std::memory_order_acquire) >= 8) w_wake();
+}
+
+extern "C" void sound_sync(void)
+{
+    if (!w_on) return;
+    unsigned h = j_head.load(std::memory_order_relaxed);
+    if (j_tail.load(std::memory_order_acquire) == h) return;
+    double t0 = ngp_profiling ? ngp_now_ms() : 0;
+    w_wake();
+    while (j_tail.load(std::memory_order_acquire) != h) sched_yield();
+    if (ngp_profiling) ngp_thr_us[NGP_TH_WSOUND] += (unsigned)((ngp_now_ms() - t0) * 1000.0);
+}
+
+static void w_stop(void)
+{
+    if (!w_on) return;
+    sound_sync();
+    w_on = false;
+    w_quit.store(true);
+    w_wake();
+    if (w_joinable) { pthread_join(w_thr, NULL); w_joinable = false; }
+}
+
+static void w_start(void)
+{
+    const char *e = getenv("NGL_SOUND_THREAD");
+    if (e && *e == '0') return;
+    w_on = true;
+    /* a small stack: every thread's default 8 MB counts against the device's small commit limit */
+    pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 512 * 1024);
+    if (pthread_create(&w_thr, &at, [](void *) -> void * { worker(); return NULL; }, NULL)) { w_on = false; return; }
+    w_joinable = true;
+    atexit(w_stop);
+}
+#else
+extern "C" void sound_sync(void) {}
+#endif
+
+extern "C" void sound_run_line(void)
+{
+#ifdef NGL_PANDORY
+    if (w_on && ng->sys == SYS_AES) {
+        job_t *j = w_slot();
+        j->type = J_LINE; j->n = (uint8_t)ncmdq; j->zres = ng->z80_reset;
+        memcpy(j->q, cmdq, sizeof cmdq[0] * (size_t)ncmdq);
+        ncmdq = 0;
+        w_push();
+        return;
+    }
+    sound_sync();
+#endif
+    run_line_impl((const cmdent_t *)cmdq, ncmdq, ng->z80_reset);
     ncmdq = 0;
-    if (ng->z80_reset) for (int c = 0; c < Z80_CYC_PER_LINE; c++) ym_clock2();   /* the YM runs on while the Z80
-                                                                                    is held in reset */
 }
 
 static void cdda_next(int32_t *l, int32_t *r)
@@ -239,6 +392,7 @@ static inline int16_t clamp16(int32_t v) { return (int16_t)(v < -32768 ? -32768 
 /* At the end of the frame: resample the YM buffer to 44.1 kHz and mix with CD-DA. */
 extern "C" void sound_end_frame(void)
 {
+    sound_sync();
     out_acc += (double)OUT_RATE * LINES_PER_FRAME * Z80_CYC_PER_LINE / Z80_CLOCK;
     int n = (int)out_acc;
     out_acc -= n;
@@ -276,6 +430,7 @@ extern "C" int sound_fetch(int16_t *out, int max_frames)
 
 extern "C" void sound_stats(void)
 {
+    sound_sync();
     port_log("Sound: %lu commands, %lu NMI acknowledges, %lu YM writes, Z80 PC=%04x\n",
              snd_stat_cmd, snd_stat_nmi_ack, snd_stat_ymw, z80.pc);
 }
@@ -291,6 +446,7 @@ extern "C" void sound_state_tail(ngstate_t *s)
    output samples are not state: they are dropped on load. */
 extern "C" void sound_state(ngstate_t *s)
 {
+    sound_sync();
     uint32_t zsize = (uint32_t)sizeof z80;
     ST_IO(s, zsize);
     if (zsize != sizeof z80) { st_fail(s); return; }

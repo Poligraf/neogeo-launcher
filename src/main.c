@@ -39,6 +39,12 @@
  *   --free-play 0|1      arcade mode: start without credits (default: settings, on)
  *   --cpu-speed PERCENT  68000 overclock, 100-400 (default: game settings, 100 = original) */
 #include "ngcd.h"
+#ifdef NGL_PANDORY
+#include "cabinet.h"
+#include "device.h"
+bool present_capturing(void);
+double present_last_swap_ms(void);
+#endif
 #include "savestate.h"
 #include "m68k.h"
 #include "recomp_rt.h"
@@ -222,6 +228,11 @@ const char **ngl_translator_argv(const char *disc, bool learn, char buf[2][1100]
 
 static void start_background_recomp(const char *disc, const char *lib_path, bool learn)
 {
+#ifdef NGL_PANDORY
+    (void)disc; (void)learn;   /* the cabinet has no compiler: translate on a PC (ports/pandory/translate.py) */
+    port_log("recomp: to translate this game, run translate.py on a PC; library goes to %s\n", lib_path);
+    return;
+#endif
     char lock[1100], dir[1024], logp[1100], buf[2][1100];
     const char *argv[8];
     if (!ngl_translator_argv(disc, learn, buf, argv)) return;
@@ -368,6 +379,17 @@ static void run_frame(void)
             recomp_sync_from_musashi();
             recomp_set_reset_deficit(rc);
         }
+#ifdef NGL_PANDORY
+        if (ngp_profiling) {
+            double t0 = ngp_now_ms();
+            sound_run_line();
+            double t1 = ngp_now_ms();
+            video_line_end(line, framebuf);
+            ngp_prof_add(NGP_T_SOUND, t1 - t0);
+            ngp_prof_add(NGP_T_VIDEO, ngp_now_ms() - t1);
+            continue;
+        }
+#endif
         sound_run_line();
         video_line_end(line, framebuf);
     }
@@ -497,6 +519,7 @@ int main(int argc, char **argv)
     int region_cli = 0, mvs_cli = -1, free_play_cli = -1, cpu_cli = -1;
     const char *disc = NULL, *lo = NULL, *bios = NULL, *recomp_lib = NULL, *profile_path = NULL;
     bool print_wait = false;
+    bool probe = false;               /* the PC builder (ports/pandory/builder): is this zip a cartridge set? */
     bool force_interp = false, print_id = false, print_dips = false, auto_recomp = true;
     const char *extract_dir = NULL, *learn_dir = NULL, *export_neo = NULL;
     int scale = 3;
@@ -522,6 +545,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--interpreter")) force_interp = true;
         else if (!strcmp(argv[i], "--no-auto-recomp")) auto_recomp = false;
         else if (!strcmp(argv[i], "--learn") && i + 1 < argc) learn_dir = argv[++i];
+        else if (!strcmp(argv[i], "--probe")) probe = true;
         else if (!strcmp(argv[i], "--print-id")) print_id = true;
         else if (!strcmp(argv[i], "--print-wait")) print_wait = true;
         else if (!strcmp(argv[i], "--print-dips")) print_dips = true;
@@ -568,6 +592,10 @@ int main(int argc, char **argv)
     if (!disc) {
         fprintf(stderr, "usage: %s <disc.cue|disc.chd|set.zip|game.neo> [--lo 000-lo.lo] [--scale N] [--trace] [--headless N] [--shot F:x.ppm] [--press F:keys]\n", argv[0]);
         return 1;
+    }
+    if (probe) {
+        bool cart_probe(const char *path);
+        return disc && cart_probe(disc) ? 0 : 1;
     }
     if (!headless && !print_id && !print_wait && !print_dips && !extract_dir && !profile_path) {
         /* windowed play: region and soft DIPs from the launcher settings (settings.h), unless given here */
@@ -760,6 +788,9 @@ int main(int argc, char **argv)
                     else m68k_write_memory_8((unsigned)poke_adr, ng->ram[poke_adr & 0x1FFFFF]);
                 }
             }
+#ifdef NGL_PANDORY
+            ngl_skip_draw = getenv("NGL_TEST_SKIP") && (f & 1);
+#endif
             run_frame();
             if (st_save_at >= 0 && (long)ng->frame == st_save_at && !state_save(st_save_path))
                 fprintf(stderr, "state: %s\n", state_error());
@@ -827,6 +858,27 @@ int main(int argc, char **argv)
     want.samples = 1024;
     SDL_AudioDeviceID adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     if (adev) SDL_PauseAudioDevice(adev, 0);
+#ifdef NGL_PANDORY
+    if (adev) fprintf(stderr, "audio: opened, device %d Hz, %d channels, %d frames a buffer (%s)\n", have.freq,
+                      have.channels, have.samples, SDL_GetCurrentAudioDriver());
+    else fprintf(stderr, "audio: %s\n", SDL_GetError());
+    for (int i = 0; i < SDL_NumJoysticks(); i++) {
+        char guid[40];
+        SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(i), guid, sizeof guid);
+        fprintf(stderr, "Joystick %d: %s, %s\n", i, SDL_JoystickNameForIndex(i), guid);
+    }
+    const char *fs = getenv("NGL_FRAMESKIP");
+    bool frameskip = !fs || strcmp(fs, "0");
+    ngp_profiling = getenv("NGL_PROFILE") && strcmp(getenv("NGL_PROFILE"), "0");
+    fprintf(stderr, "frame skip: %s\n", frameskip ? "on (1 in a row at most)" : "off");
+    fprintf(stderr, "profile: %s\n", ngp_profiling ? "on" : "off (set NGL_PROFILE=1 in the launcher)");
+    ngp_start_t start_key[2] = { { 0 }, { 0 } };
+    bool chord = false, menu_before = false;
+    static Uint8 dead[SDL_NUM_SCANCODES];   /* held when the menu closed: nothing until let go */
+    ngp_pace_t pace;
+    ngp_pace_start(&pace, now_ms());
+    int loud = 0, made = 0, sound_frames = 0;
+#endif
 
     SDL_GameController **pad = s_pad;
     bool running = true, fast = false, restart = false, combo_held = false, quit_all = false;
@@ -842,6 +894,25 @@ int main(int argc, char **argv)
         present_cursor_sync();
         while (SDL_PollEvent(&e)) {
             bool menu_was_open = present_menu_active();   /* an open menu handles its own keys (Esc = back) */
+#ifdef NGL_PANDORY
+            if (e.type == SDL_KEYDOWN && !e.key.repeat) {
+                const NglInputMap *map = present_input_map();
+                int sc = e.key.keysym.scancode, one = map->key[0][NGI_START], two = map->key[1][NGI_START];
+                bool used = false;
+                for (int p = 0; p < 2; p++) for (int i = 0; i < NGI_COUNT; i++) used = used || map->key[p][i] == sc;
+                ngp_log_key(sc, SDL_GetScancodeName(e.key.keysym.scancode), used);
+                if ((sc == one || sc == two) && !present_capturing()) {
+                    const Uint8 *ks = SDL_GetKeyboardState(NULL);
+                    if (ngp_chord_down(true, false, ks[sc == one ? two : one], &chord)) {   /* 1+2: the menu */
+                        ngp_start_cancel(&start_key[0]);
+                        ngp_start_cancel(&start_key[1]);
+                        present_toggle_menu();
+                        continue;
+                    }
+                    if (chord) continue;
+                }
+            }
+#endif
             present_event(&e);
             if (e.type == SDL_QUIT) running = false;
             else if (e.type == SDL_CONTROLLERDEVICEADDED) {
@@ -893,10 +964,35 @@ int main(int argc, char **argv)
             k = held;
         }
         ng->in_p1 = 0; ng->in_p2 = 0; ng->in_status = 0; ngl_in_coin = 0;
+#ifdef NGL_PANDORY
+        {
+            const NglInputMap *map = present_input_map();
+            ngp_chord_release(k[map->key[0][NGI_START]], k[map->key[1][NGI_START]], &chord);
+            static Uint8 live[SDL_NUM_SCANCODES];
+            bool menu_now = present_menu_active();
+            if (menu_before && !menu_now) memcpy(dead, k, sizeof dead);
+            menu_before = menu_now;
+            for (int i = 0; i < SDL_NUM_SCANCODES; i++) {
+                if (!k[i]) dead[i] = 0;
+                live[i] = k[i] && !dead[i];
+            }
+            k = live;
+            if (menu_now || chord) { ngp_start_cancel(&start_key[0]); ngp_start_cancel(&start_key[1]); }
+        }
+#endif
         if (!present_menu_active() && !combo) {
             const NglInputMap *map = present_input_map();
             unsigned b1 = player_bits(map, 0, k, pad[0]), b2 = player_bits(map, 1, k, pad[1]);
             ng->in_p1 = (uint8_t)b1; ng->in_p2 = (uint8_t)b2;
+#ifdef NGL_PANDORY
+            /* Start: held back for the 1+2 chord, and a coin goes in first (arcade mode) */
+            {
+                int s1 = ngp_start_step(&start_key[0], (b1 >> NGI_START) & 1);
+                int s2 = ngp_start_step(&start_key[1], (b2 >> NGI_START) & 1);
+                b1 = (b1 & ~(1u << NGI_START)) | (s1 & NGP_OUT_START ? 1u << NGI_START : 0) | (s1 & NGP_OUT_COIN ? 1u << NGI_COIN : 0);
+                b2 = (b2 & ~(1u << NGI_START)) | (s2 & NGP_OUT_START ? 1u << NGI_START : 0) | (s2 & NGP_OUT_COIN ? 1u << NGI_COIN : 0);
+            }
+#endif
             if (b1 & 1u << NGI_START) ng->in_status |= ST_P1START;
             if (b1 & 1u << NGI_SELECT) ng->in_status |= ST_P1SELECT;
             if (b2 & 1u << NGI_START) ng->in_status |= ST_P2START;
@@ -943,9 +1039,27 @@ int main(int argc, char **argv)
             }
         }
 
+#ifdef NGL_PANDORY
+        run_hz = 60.0; emulate = true; timer = true;
+        ngl_skip_draw = pace.skip && !present_menu_active();
+        bool ran = !present_menu_active();
+        double t_frame = now_ms();
+#endif
         if (!present_menu_active() && emulate) { /* the menu pauses the game */
             run_frame();
+#ifdef NGL_PANDORY
+            ngp_prof_add(NGP_T_FRAME, now_ms() - t_frame);
+#endif
             int n = sound_fetch(abuf, 4096);
+#ifdef NGL_PANDORY
+            made += n;
+            for (int i = 0; i < n * 2; i++) { int a = abs(abuf[i]); if (a > loud) loud = a; }
+            if (++sound_frames % 60 == 0 && sound_frames <= 3600) {
+                fprintf(stderr, "audio: frame %d, %d samples made, loudest so far %d, %u bytes waiting\n", sound_frames,
+                        made, loud, adev ? (unsigned)SDL_GetQueuedAudioSize(adev) : 0u);
+                made = 0;
+            }
+#endif
             int vol = present_volume();
             if (vol < 100) for (int i = 0; i < n * 2; i++) abuf[i] = (int16_t)(abuf[i] * vol / 100);
             if (adev && n > 0 && !fast) {
@@ -989,6 +1103,21 @@ int main(int argc, char **argv)
                 }
             }
         }
+#ifdef NGL_PANDORY
+        (void)timer; (void)next;
+        if (ran) {
+            double now = now_ms(), wait = ngp_pace_frame(&pace, now, present_last_swap_ms(), 1000.0 / run_hz, frameskip);
+            if (fast) { ngp_pace_start(&pace, now); wait = 0; }
+            if (wait > 0) wait_until(now + wait);
+            if (now - t_frame > 100 || state_action) ngp_prof_reset();
+            else { ngp_prof_add(NGP_T_WAIT, wait); ngp_prof_frame(ngl_skip_draw); }
+        } else {                                 /* menu: no skips, nothing counted */
+            ngp_prof_reset();
+            SDL_Delay(8);
+            ngp_pace_start(&pace, now_ms());
+        }
+        continue;
+#endif
         if (!fast && timer) {                    /* ORIGINAL, or no vsync: precise timer */
             next += 1000.0 / run_hz;
             double now = now_ms();
@@ -997,6 +1126,9 @@ int main(int argc, char **argv)
         } else next = now_ms();
     }
     present_close();
+#ifdef NGL_PANDORY
+    recomp_stats();
+#endif
     if (restart) {                                /* restart the game with the same arguments (new settings apply) */
         if (adev) SDL_CloseAudioDevice(adev);
         SDL_Quit();

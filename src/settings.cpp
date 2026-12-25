@@ -13,6 +13,17 @@
 
 extern "C" void ngl_input_defaults(NglInputMap *m)
 {
+#ifdef NGL_PANDORY
+    /* the cabinet: joystick, A B C D, Start 1/2, Select I/9 (a coin in arcade mode) */
+    static const int keys[2][NGI_COUNT] = {
+        { SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
+          SDL_SCANCODE_A, SDL_SCANCODE_B, SDL_SCANCODE_C, SDL_SCANCODE_D, SDL_SCANCODE_1, SDL_SCANCODE_I,
+          0, 0, 0, 0, 0 },
+        { SDL_SCANCODE_PAGEUP, SDL_SCANCODE_PAGEDOWN, SDL_SCANCODE_HOME, SDL_SCANCODE_END,
+          SDL_SCANCODE_K, SDL_SCANCODE_L, SDL_SCANCODE_M, SDL_SCANCODE_N, SDL_SCANCODE_2, SDL_SCANCODE_9,
+          0, 0, 0, 0, 0 },
+    };
+#else
     static const int keys[2][NGI_COUNT] = {
         { SDL_SCANCODE_UP, SDL_SCANCODE_DOWN, SDL_SCANCODE_LEFT, SDL_SCANCODE_RIGHT,
           SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D, SDL_SCANCODE_F, SDL_SCANCODE_RETURN, SDL_SCANCODE_BACKSPACE,
@@ -21,6 +32,7 @@ extern "C" void ngl_input_defaults(NglInputMap *m)
           SDL_SCANCODE_7, SDL_SCANCODE_8, SDL_SCANCODE_9, SDL_SCANCODE_0, SDL_SCANCODE_2, SDL_SCANCODE_3,
           0, 0, 0, 0, SDL_SCANCODE_6 },
     };
+#endif
     static const int pad[NGI_COUNT] = {
         SDL_CONTROLLER_BUTTON_DPAD_UP, SDL_CONTROLLER_BUTTON_DPAD_DOWN, SDL_CONTROLLER_BUTTON_DPAD_LEFT,
         SDL_CONTROLLER_BUTTON_DPAD_RIGHT, SDL_CONTROLLER_BUTTON_X, SDL_CONTROLLER_BUTTON_A, SDL_CONTROLLER_BUTTON_Y,
@@ -158,6 +170,12 @@ static std::string fmt_params(const ShaderParams &p)
 Settings load_settings()
 {
     Settings s;
+#ifdef NGL_PANDORY
+    /* cabinet defaults (launcher.ini overrides them): a quiet start, since the mixer is at its maximum */
+    s.fullscreen = true;
+    s.volume = 10;
+    s.smooth = true;
+#endif
     read_kv(config_dir() + "/launcher.ini", [&](const std::string &k, const std::string &v) {
         int i = atoi(v.c_str());
         if (k == "rom_dir" && !v.empty()) s.rom_dirs.push_back(v);
@@ -179,6 +197,11 @@ Settings load_settings()
         else if (k == "p1.pad" || k == "p2.pad") parse_ints(v, s.input.pad[k[1] - '1'], NGI_COUNT, -1, NGI_PAD_RT);
         else if (k.rfind("param.", 0) == 0) s.shader_params[k.substr(6)] = (float)atof(v.c_str());
     });
+#ifdef NGL_PANDORY
+    /* the roms folder beside the program is always searched, wherever the card is mounted */
+    const std::string own = std::string(plat_exe_dir()) + "/roms";
+    if (std::find(s.rom_dirs.begin(), s.rom_dirs.end(), own) == s.rom_dirs.end()) s.rom_dirs.insert(s.rom_dirs.begin(), own);
+#endif
     return s;
 }
 
@@ -186,7 +209,12 @@ void save_settings(const Settings &s)
 {
     make_dirs(config_dir());
     std::string t = "# Neo Geo Launcher settings\n";
-    for (auto &d : s.rom_dirs) t += "rom_dir=" + d + "\n";
+    for (auto &d : s.rom_dirs) {
+#ifdef NGL_PANDORY
+        if (d == std::string(plat_exe_dir()) + "/roms") continue;   /* added on loading: the card may move */
+#endif
+        t += "rom_dir=" + d + "\n";
+    }
     char buf[512];
     snprintf(buf, sizeof buf, "scale=%d\nfullscreen=%d\nregion=%d\nscale_mode=%d\naspect=%d\nsmooth=%d\nvolume=%d\nshader_on=%d\ntext_size=%d\n",
              s.scale, s.fullscreen, s.region, s.scale_mode, s.aspect, s.smooth, s.volume, s.shader_on, s.text_size);
