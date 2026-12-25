@@ -34,6 +34,8 @@ Copy `card_files/pandory` onto the card. To add what the cabinet met during play
 | Sound chip | made in blocks between register writes, and only the values that change (`ngl_block.ipp`) |
 | Sound CPU | whole instructions while nothing can interrupt them (`z80_fast.h`; `z80_fast.inc` is generated from the core by `gen_z80_fast.py`; `NGL_Z80_FAST=0` turns it off) |
 | Frame end | the sound thread mixes; the game does not wait for it (up to one frame later) |
+| Pace | follows the display's refresh (`vblank.c`: DRM_IOCTL_WAIT_VBLANK on card0), because SDL's vsync does not wait on the device; the timer if that fails |
+| Waiting loops | `tst`/`btst`/`bclr` on a flag in work RAM and a branch back: one round is run, the others of the time slice only add their cycles (`idle_skip` in `recomp_rt.c`) |
 | Too slow | at most every other picture is not drawn (`NGL_FRAMESKIP=0` turns that off) |
 | Language | C++14 for GCC 6.3 (`compat.h`; one `constexpr` removed in ymfm) |
 
@@ -46,4 +48,7 @@ Copy `card_files/pandory` onto the card. To add what the cabinet met during play
   and three over 900 as ARM code give the same sound, memory and last picture as before the sound work.
 - `tests/testcart/make.py <dir>`: builds a test cartridge from our own 68000 and Z80 code. Run it on a PC
   build and on the ARM build with `--headless 900`, `NGL_HASHLOG=file` and `--wav file`; the files must be equal.
+- Waiting loops: mslug2, fatfury3 and aof3 at 100 and 300 % CPU speed, 900 frames as ARM code: sound, memory and
+  picture the same with and without `NGL_IDLE=0`.
+- `tests/vblank_preload.c`: a 59.94 Hz display for the ARM build under qemu; `VBL_FAIL=n` makes it fail.
 - `tests/keys_preload.c`: presses cabinet keys in the running program (under qemu).

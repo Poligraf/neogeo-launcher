@@ -876,6 +876,8 @@ int main(int argc, char **argv)
     bool chord = false, menu_before = false;
     static Uint8 dead[SDL_NUM_SCANCODES];   /* held when the menu closed: nothing until let go */
     ngp_pace_t pace;
+    double vb_ms = 1000.0 / 60;
+    bool vb = ngp_vblank_open(&vb_ms);
     ngp_pace_start(&pace, now_ms());
     int loud = 0, made = 0, sound_frames = 0;
     { extern int sound_async; sound_async = 1; }
@@ -1041,7 +1043,7 @@ int main(int argc, char **argv)
         }
 
 #ifdef NGL_PANDORY
-        run_hz = 60.0; emulate = true; timer = true;
+        run_hz = vb ? 1000.0 / ngp_vblank_period() : 60.0; emulate = true; timer = true;
         ngl_skip_draw = pace.skip && !present_menu_active();
         bool ran = !present_menu_active();
         double t_frame = now_ms();
@@ -1107,10 +1109,19 @@ int main(int argc, char **argv)
 #ifdef NGL_PANDORY
         (void)timer; (void)next;
         if (ran) {
-            double now = now_ms(), wait = ngp_pace_frame(&pace, now, present_last_swap_ms(), 1000.0 / run_hz, frameskip);
+            /* with the refresh known, `due` is the refresh this frame's picture goes up at */
+            double now = now_ms(), at;
+            double wait = ngp_pace_frame(&pace, now, vb ? 0 : present_last_swap_ms(), 1000.0 / run_hz, frameskip);
             if (fast) { ngp_pace_start(&pace, now); wait = 0; }
-            if (wait > 0) wait_until(now + wait);
-            if (now - t_frame > 100 || state_action) ngp_prof_reset();
+            ngp_prof_shown(now - t_frame, vb && !fast && wait <= 0 && !ngl_skip_draw);
+            if (vb && !fast) {
+                if ((vb = ngp_vblank_last(&at))) {
+                    bool passed = ngp_pace_refresh(&pace, at, 1000.0 / run_hz);
+                    if (wait > 0 && !passed && (vb = ngp_vblank_wait(&at))) pace.due = at;
+                }
+                wait = wait > 0 ? now_ms() - now : 0;
+            } else if (wait > 0) wait_until(now + wait);
+            if (state_action) ngp_prof_reset();
             else { ngp_prof_add(NGP_T_WAIT, wait); ngp_prof_frame(ngl_skip_draw); }
         } else {                                 /* menu: no skips, nothing counted */
             ngp_prof_reset();

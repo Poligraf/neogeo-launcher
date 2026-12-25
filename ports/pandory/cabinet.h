@@ -73,4 +73,14 @@ static inline double ngp_pace_frame(ngp_pace_t *p, double now, double swap_ms, d
     if (late > period * 0.5) { p->skip = allow_skip && !skipped; return 0; }
     return late < 0 ? -late : 0;
 }
+
+/* `at` = the time of the latest refresh: puts due on the display's own beat. True when the refresh that due stands
+   for has passed already (a clock a little off must not cost a whole refresh). */
+static inline bool ngp_pace_refresh(ngp_pace_t *p, double at, double period)
+{
+    double n = (p->due - at) / period;
+    int k = (int)(n < 0 ? n - 0.5 : n + 0.5);
+    if (k > -8 && k < 8) p->due = at + k * period;
+    return k <= 0;
+}
 #endif

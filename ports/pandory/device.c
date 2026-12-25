@@ -16,7 +16,8 @@ int ngl_skip_draw;
 volatile unsigned ngp_thr_us[NGP_TH_COUNT];
 
 static double sum[NGP_T_COUNT], t_first;
-static int frames, skipped_n;
+static int frames, skipped_n, late_n, hitch_n;
+static double longest;
 
 double ngp_now_ms(void)
 {
@@ -30,8 +31,16 @@ void ngp_prof_add(int stage, double ms) { sum[stage] += ms; }
 void ngp_prof_reset(void)
 {
     memset(sum, 0, sizeof sum);
-    frames = skipped_n = 0;
+    frames = skipped_n = late_n = hitch_n = 0;
+    longest = 0;
     t_first = 0;
+}
+
+void ngp_prof_shown(double frame_ms, bool late)
+{
+    late_n += late;
+    hitch_n += frame_ms > 34;
+    if (frame_ms > longest) longest = frame_ms;
 }
 
 static long rss_kb(void)
@@ -64,6 +73,9 @@ void ngp_prof_frame(bool skipped)
                     " | %d of %d pictures skipped | rss %ld kB\n",
             frames * 1000.0 / (now - t_first), cpu / frames, sum[NGP_T_VIDEO] / frames, sum[NGP_T_SOUND] / frames,
             sum[NGP_T_DRAW] / frames, sum[NGP_T_SWAP] / frames, sum[NGP_T_WAIT] / frames, skipped_n, frames, rss_kb());
+    double p = ngp_vblank_period();
+    fprintf(stderr, "display: %.3f Hz | %d pictures late for their refresh | longest frame %.1f ms, %d over 34 ms\n",
+            p > 0 ? 1000 / p : 0.0, late_n, longest, hitch_n);
     ngp_prof_reset();
     t_first = now;
 }

@@ -3,7 +3,7 @@ set(PD ${CMAKE_SOURCE_DIR}/ports/pandory)
 add_executable(neogeo-launcher
   src/main.c src/bus68k.c src/hle_bios.c src/video.c src/disc.c src/cart.c src/cart_prot.c src/sound.cpp
   src/recomp_rt.c src/savestate.c src/gui.cpp src/settings.cpp src/neoui.cpp src/controls_ui.cpp
-  ${PD}/present_sdl.cpp ${PD}/menu/menu_sdl.cpp ${PD}/device.c
+  ${PD}/present_sdl.cpp ${PD}/menu/menu_sdl.cpp ${PD}/device.c ${PD}/vblank.c
   src/platform.c third_party/neogeorecomp/src/cpu.c)
 target_compile_definitions(neogeo-launcher PRIVATE NGL_VERSION="${NGL_VERSION}" NGL_PANDORY)
 # ports/pandory/menu first: its imgui.h stands in for Dear ImGui's

@@ -120,6 +120,37 @@ int main(void)
         CHECK(!twice);
         CHECK(t < 600 * P * 1.05);                      /* the game keeps its speed */
     }
+    /* a display that nobody waits for: 59.94 Hz, frames of 6 to 13 ms. The timer loses and repeats pictures, following
+       the refresh does not; also with a period known 0.1 % wrong at first, and after a frame that took 50 ms */
+    {
+        int bad[2] = { 0, 0 }, shown_n[2] = { 0, 0 };
+        for (int vb = 0; vb < 2; vb++) {
+            const double V = 1000.0 / 59.94, off = 5.0;          /* refresh k is at off + k V */
+            double P = vb ? V * 1.001 : 1000.0 / 60.0, t = 0;
+            ngp_pace_t p; ngp_pace_start(&p, 0);
+            long last = -1;
+            unsigned rs = 1;
+            for (int f = 0; f < 20000; f++) {
+                rs = rs * 1103515245u + 12345u;
+                t += f == 5000 ? 50.0 : 6.0 + (rs >> 16) % 700 / 100.0;
+                bool skipped = p.skip;
+                long up = (long)((t - off) / V) + 1;             /* the refresh that shows it */
+                if (!skipped) {
+                    if (f > 20 && (f < 5000 || f > 5010)) bad[vb] += last >= 0 && up != last + 1;
+                    last = up; shown_n[vb]++;
+                } else last++;
+                double w = ngp_pace_frame(&p, t, 0, P, true);
+                if (!vb) { t += w; continue; }
+                double at = off + (up - 1) * V;
+                bool passed = ngp_pace_refresh(&p, at, P);
+                if (w > 0 && !passed) { t = off + up * V; p.due = t; }
+            }
+        }
+        printf("pictures lost or repeated in 20000: timer %d, following the refresh %d\n", bad[0], bad[1]);
+        CHECK(bad[0] > 20);
+        CHECK(bad[1] == 0);
+        CHECK(shown_n[1] > 19990);
+    }
     /* skipping switched off */
     {
         ngp_pace_t p; ngp_pace_start(&p, 0);

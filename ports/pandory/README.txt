@@ -1,8 +1,9 @@
 NEO GEO LAUNCHER 0.16 for Pandory DX   (test build)
 Upstream: neogeo-launcher (MIT), a Neo Geo CD and AES/MVS recompiler and player.
 
-Runs on the device. This build makes the sound with far less work, which was what
-slowed heavy scenes down; its speed on the device is not measured yet. Games you have
+Runs on the device. This build shows each picture in step with the screen (before, some
+were lost although the game ran at full speed) and no longer works through the time a
+game spends waiting; neither is confirmed on the device yet. Games you have
 already translated (NATIVE) keep working, nothing has to be translated again.
 
 WHAT YOU ADD
@@ -38,6 +39,9 @@ HOW TO QUIT
 VOLUME
   Starts at 10 %. Change it in the in-game menu: VOLUME.
 
+A GAME THAT IS SLOW ON THE REAL NEO GEO TOO (METAL SLUG 2)
+  In the game: 1+2, CPU SPEED, 150 % or 200 %. It is kept for that game.
+
 SPEED: TRANSLATE YOUR GAMES ON A PC
   A game marked INTERPRETER runs without translation, which is much more work for the
   device. The cabinet cannot translate. Do it on a PC with translate.py from the source
@@ -57,6 +61,8 @@ SWITCHES (in roms_pandory/scripts/neogeo-launcher.sh)
   NGL_PROFILE=1      frame timing in the log (on in this test build)
   NGL_FRAMESKIP=0    draw every frame (the default may skip every other one if too slow)
   NGL_Z80_FAST=0     the sound CPU clock by clock, as before (slow; to compare)
+  NGL_VBLANK=0       pace by the clock, not by the screen
+  NGL_IDLE=0         work through waiting loops, as before (to compare)
   NGL_NO_CRASH_NOTE=1  no crash report in the log
 
 Licences: LICENSE and licenses/. Built with Linaro GCC 6.3.1 against SDL 2.0.7.
