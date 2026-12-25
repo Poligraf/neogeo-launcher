@@ -205,6 +205,9 @@ public:
 	// return a reference to our registers
 	RegisterType &regs() const { return m_regs; }
 
+	// NGL block rendering (ngl_block.ipp)
+	template<class> friend class fm_channel;
+
 	// simple getters for debugging
 	envelope_state debug_eg_state() const { return m_env_state; }
 	uint16_t debug_eg_attenuation() const { return m_env_attenuation; }
@@ -286,6 +289,9 @@ public:
 	void output_2op(output_data &output, uint32_t rshift, int32_t clipmax) const;
 	void output_4op(output_data &output, uint32_t rshift, int32_t clipmax) const;
 
+	// NGL: clock and add `count` samples at once, see ngl_block.ipp
+	void ngl_block(uint32_t count, uint32_t env_counter, int32_t lfo_raw_pm, bool active, int32_t *left, int32_t *right);
+
 	// compute the special OPL rhythm channel outputs
 	void output_rhythm_ch6(output_data &output, uint32_t rshift, int32_t clipmax) const;
 	void output_rhythm_ch7(uint32_t phase_select, output_data &output, uint32_t rshift, int32_t clipmax) const;
@@ -306,6 +312,8 @@ public:
 	fm_operator<RegisterType> *debug_operator(uint32_t index) const { return m_op[index]; }
 
 private:
+	template<int Algorithm> void ngl_run(uint32_t count, uint32_t env_counter, uint32_t const *step, int32_t *left, int32_t *right);
+
 	// helper to add values to the outputs based on channel enables
 	void add_to_output(uint32_t choffs, output_data &output, int32_t value) const
 	{
@@ -374,6 +382,10 @@ public:
 
 	// compute sum of channel outputs
 	void output(output_data &output, uint32_t rshift, int32_t clipmax, uint32_t chanmask) const;
+
+	// NGL: clock() and output() (rshift 1, no clipping) for `count` samples at once, see ngl_block.ipp;
+	// adds to left/right and returns the envelope counter from before the block
+	uint32_t ngl_block(uint32_t count, uint32_t chanmask, int32_t *left, int32_t *right);
 
 	// write to the OPN registers
 	void write(uint16_t regnum, uint8_t data);

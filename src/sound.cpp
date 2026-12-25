@@ -20,6 +20,7 @@ extern "C" {
 #include <pthread.h>
 #include <unistd.h>
 #include "device.h"
+#include "z80_fast.h"
 #endif
 
 static const int OUT_RATE = 44100;
@@ -61,6 +62,48 @@ static void w_start(void);
 static uint32_t ym_rate;
 static int ym_div = 144;            /* YM cycles per sample */
 static double ym_acc;                 /* YM clocks since the last sample (whole numbers) */
+#ifdef NGL_PANDORY
+/* The YM2610's samples are not made one by one: they are counted, and made as one block when something could tell
+   the difference (a register write, a read of the end flags, a timer, the end of the frame). ymfm gives 8448
+   samples a frame, of which the output takes 740 (sound_end_frame); its FM part changes every 9 samples and its
+   SSG part every 2, so only those values are kept. */
+enum { YM_DIV = 16, FM_MAX = 1200, SSG_MAX = 5000 };
+static int ym_clk;                    /* ym_acc as an integer */
+static uint32_t ym_due;               /* samples counted but not made */
+static int16_t fr_fm[2 * FM_MAX];     /* this frame's FM/ADPCM values (L,R) */
+static uint16_t fr_ssg[SSG_MAX];      /* this frame's SSG sums */
+static ymfm::ym2610::ngl_sink fr = { fr_fm, 0, fr_ssg, 0 };
+static uint32_t fr_n, fr_index;       /* samples of this frame, ymfm's index of its first one */
+static int32_t fr_l, fr_r, fr_s;      /* what was playing when it began */
+static void ym_frame_begin(void)
+{
+    fr.nfm = fr.nssg = 0; fr_n = 0;
+    fr_index = ym->ngl_sampindex();
+    ym->ngl_last(fr_l, fr_r, fr_s);
+}
+static void ym_sync(void)
+{
+    if (!ym_due) return;
+    if (fr.nfm + ym_due / 9 + 2 > FM_MAX || fr.nssg + ym_due / 2 + 2 > SSG_MAX) {  /* cannot happen: 264 lines a frame */
+        while (ym_due > 8000) { ym_frame_begin(); ym->ngl_advance(8000, fr); ym_due -= 8000; }
+        ym_frame_begin();
+    }
+    ym->ngl_advance(ym_due, fr);
+    fr_n += ym_due;
+    ym_due = 0;
+}
+/* sample k of this frame */
+static inline void ym_sample(uint32_t k, int32_t *l, int32_t *r)
+{
+    uint32_t r9 = fr_index % 9, r2 = fr_index & 1;
+    uint32_t f = (r9 + k) / 9 + (r9 == 0), g = (r2 + k) / 2 + (r2 == 0);
+    if (f > fr.nfm) f = fr.nfm;       /* (the index wraps once in 2 hours) */
+    if (g > fr.nssg) g = fr.nssg;
+    int32_t s = (g ? fr_ssg[g - 1] : fr_s) * 2 / 3 / 2;
+    *l = (f ? fr_fm[2 * f - 2] : fr_l) + s;
+    *r = (f ? fr_fm[2 * f - 1] : fr_r) + s;
+}
+#endif
 static std::vector<int32_t> ym_buf;   /* stereo pairs (L,R) of this frame */
 static std::vector<int16_t> out_ring; /* finished 44.1 kHz samples */
 static size_t ring_r, ring_w;
@@ -81,6 +124,8 @@ extern "C" void sound_init(void)
     out_ring.assign(OUT_RATE, 0);
     pins = z80_init(&z80);
 #ifdef NGL_PANDORY
+    if (ym_div != YM_DIV) { fprintf(stderr, "sound: unexpected YM2610 rate\n"); abort(); }
+    ym_frame_begin();
     if (!w_on) w_start();
 #endif
 }
@@ -154,7 +199,11 @@ static uint8_t io_read(uint8_t port, uint16_t addr)
     case 0x00: nmi_pending = false; snd_stat_nmi_ack++; return ng->sound_cmd;
     case 0x04: return ym->read(0);
     case 0x05: return ym->read(1);
-    case 0x06: return ym->read(2);
+    case 0x06:
+#ifdef NGL_PANDORY
+        ym_sync();                             /* the ADPCM end flags */
+#endif
+        return ym->read(2);
     case 0x07: return ym->read(3);
     }
     return 0;
@@ -163,7 +212,11 @@ static uint8_t io_read(uint8_t port, uint16_t addr)
 static void io_write(uint8_t port, uint8_t v)
 {
     switch (port) {
-    case 0x04: case 0x05: case 0x06: case 0x07: ym->write(port & 3, v); snd_stat_ymw++; break;
+    case 0x04: case 0x05: case 0x06: case 0x07:
+#ifdef NGL_PANDORY
+        if (port & 1) ym_sync();               /* data; the address ports change nothing that is heard */
+#endif
+        ym->write(port & 3, v); snd_stat_ymw++; break;
     case 0x0C: ng->sound_reply = v; break;
     case 0x00: ng->sound_cmd = 0; break;   /* clears the command latch */
     }
@@ -183,6 +236,9 @@ static inline void ym_timers(int clocks)
         if (ymif.timer[t] <= 0) {
             int32_t over = ymif.timer[t];
             ymif.timer[t] = -1;
+#ifdef NGL_PANDORY
+            ym_sync();
+#endif
             ymif.expire((uint32_t)t);   /* the engine may reload the timer */
             if (ymif.timer[t] > 0) ymif.timer[t] += over;
         }
@@ -194,6 +250,10 @@ static inline void ym_timers(int clocks)
 static inline void ym_clock2(void)
 {
     ym_timers(2);
+#ifdef NGL_PANDORY
+    if ((ym_clk += 2) >= YM_DIV) { ym_clk -= YM_DIV; ym_due++; }
+    return;
+#endif
     ym_acc += 2;
     if (ym_acc >= ym_div) {
         ym_acc -= ym_div;
@@ -204,12 +264,62 @@ static inline void ym_clock2(void)
     }
 }
 
-/* one raster line of Z80 + YM for the given commands; zreset = the Z80 is held in reset */
-static void run_line_impl(const cmdent_t *cq, int ncq, bool zreset)
+#ifdef NGL_PANDORY
+static int fast_on = -1;              /* NGL_Z80_FAST=0: the clock-by-clock core only */
+
+/* the mapping cart_z80_ptr() gives, as pages; made again when a bank, or the ROM, changed */
+static void fast_map(void)
+{
+    static uint8_t bank[4]; static const uint8_t *rom; static bool made;
+    static uint8_t none[0x800];
+    if (made && rom == ng->m1 && !memcmp(bank, ng->z80_bank, sizeof bank)) return;
+    if (!made) memset(none, 0xFF, sizeof none);
+    made = true; rom = ng->m1; memcpy(bank, ng->z80_bank, sizeof bank);
+    zf_ram = ng->z80ram;
+    for (int p = 0; p < 32; p++) {
+        const uint8_t *q = cart_z80_ptr((uint16_t)(p << 11), false);
+        zf_page[p] = q ? q : none;
+    }
+}
+
+/* whole instructions from clock c on, as long as nothing from outside can come in between; returns the clocks */
+static inline int run_fast(int c, int next_event)
+{
+    const bool nmi = nmi_pending && nmi_enabled, irq = ymif.irq;
+    if ((z80.int_bits & Z80_NMI) || ((z80.int_bits & Z80_INT) != 0) != irq || (irq && z80.iff1) ||
+        nmi != ((z80.pins & Z80_NMI) != 0) || (pins & Z80_HALT)) return 0;
+    int limit = next_event - c;
+    for (int t = 0; t < 2; t++)
+        if (ymif.timer[t] >= 0 && (ymif.timer[t] - 1) / 2 < limit) limit = (ymif.timer[t] - 1) / 2;
+    if (limit < 4) return 0;
+    fast_map();
+    int n = z80_run_fast(&z80, limit, &pins);
+    if (n) {
+        for (int t = 0; t < 2; t++) if (ymif.timer[t] >= 0) ymif.timer[t] -= 2 * n;
+        ym_clk += 2 * n;
+        ym_due += (uint32_t)ym_clk / YM_DIV;
+        ym_clk %= YM_DIV;
+    }
+    return n;
+}
+#endif
+
+/* one raster line (or several without commands) of Z80 + YM for the given commands; zreset = the Z80 is held in reset */
+static void run_line_impl(const cmdent_t *cq, int ncq, bool zreset, int total = Z80_CYC_PER_LINE)
 {
     if (!zreset) {
         int qi = 0;
-        for (int c = 0; c < Z80_CYC_PER_LINE; c++) {
+#ifdef NGL_PANDORY
+        if (fast_on < 0) { const char *e = getenv("NGL_Z80_FAST"); fast_on = !(e && *e == '0'); }
+        const bool fast = fast_on && ng->sys == SYS_AES && !(ng->m1_size & 0x7FF);
+#endif
+        for (int c = 0; c < total; c++) {
+#ifdef NGL_PANDORY
+            if (fast && z80.step == Z80_M1_T2) {
+                c += run_fast(c, qi < ncq && cq[qi].at < total ? cq[qi].at : total);
+                if (c >= total) break;
+            }
+#endif
             while (qi < ncq && cq[qi].at <= c) { ng->sound_cmd = cq[qi].cmd; nmi_pending = true; qi++; }
             if (nmi_pending && nmi_enabled) pins |= Z80_NMI; else pins &= ~Z80_NMI;
             if (ymif.irq) pins |= Z80_INT; else pins &= ~Z80_INT;
@@ -235,7 +345,7 @@ static void run_line_impl(const cmdent_t *cq, int ncq, bool zreset)
         if (!(nmi_pending && nmi_enabled)) pins &= ~Z80_NMI;
     }
     else for (int qi = 0; qi < ncq; qi++) { ng->sound_cmd = cq[qi].cmd; nmi_pending = true; }
-    if (zreset) for (int c = 0; c < Z80_CYC_PER_LINE; c++) ym_clock2();   /* the YM runs on while the Z80
+    if (zreset) for (int c = 0; c < total; c++) ym_clock2();   /* the YM runs on while the Z80
                                                                              is held in reset */
 }
 
@@ -273,12 +383,18 @@ static void worker(void)
     for (;;) {
         unsigned t = j_tail.load(std::memory_order_relaxed);
         if (t != j_head.load(std::memory_order_acquire)) {
-            if (ngp_profiling) {
-                double t0 = ngp_now_ms();
-                do_job(jobs[t % JOBS]);
-                ngp_thr_us[NGP_TH_SOUND] += (unsigned)((ngp_now_ms() - t0) * 1000.0);
-            } else do_job(jobs[t % JOBS]);
-            j_tail.store(t + 1, std::memory_order_release);
+            /* lines without commands that are already there run as one stretch */
+            unsigned h = j_head.load(std::memory_order_acquire), k = 0;
+            while (k < 32 && t + k != h) {
+                const job_t &j = jobs[(t + k) % JOBS];
+                if (j.type != J_LINE || j.n || j.zres) break;
+                k++;
+            }
+            double t0 = ngp_profiling ? ngp_now_ms() : 0;
+            if (k > 1) run_line_impl(NULL, 0, false, (int)k * Z80_CYC_PER_LINE);
+            else { k = 1; do_job(jobs[t % JOBS]); }
+            if (ngp_profiling) ngp_thr_us[NGP_TH_SOUND] += (unsigned)((ngp_now_ms() - t0) * 1000.0);
+            j_tail.store(t + k, std::memory_order_release);
             continue;
         }
         if (w_quit.load()) return;
@@ -396,14 +512,23 @@ extern "C" void sound_end_frame(void)
     out_acc += (double)OUT_RATE * LINES_PER_FRAME * Z80_CYC_PER_LINE / Z80_CLOCK;
     int n = (int)out_acc;
     out_acc -= n;
+#ifdef NGL_PANDORY
+    ym_sync();
+    size_t in_n = fr_n;
+#else
     size_t in_n = ym_buf.size() / 2;
+#endif
     for (int i = 0; i < n; i++) {
         int32_t yl = 0, yr = 0;
         if (in_n) {
             double pos = (double)i * in_n / n;
             size_t k = (size_t)pos;
             if (k >= in_n) k = in_n - 1;
+#ifdef NGL_PANDORY
+            ym_sample((uint32_t)k, &yl, &yr);
+#else
             yl = ym_buf[k * 2]; yr = ym_buf[k * 2 + 1];
+#endif
         }
         int32_t cl, cr;
         cdda_next(&cl, &cr);
@@ -413,6 +538,9 @@ extern "C" void sound_end_frame(void)
         out_ring[ring_w + 1] = clamp16(yr + (cr * 3) / 4);
         ring_w = next;
     }
+#ifdef NGL_PANDORY
+    ym_frame_begin();
+#endif
     ym_buf.clear();
 }
 
@@ -455,7 +583,14 @@ extern "C" void sound_state(ngstate_t *s)
     ST_IO(s, nmi_pending);
     ST_IO(s, ymif.timer);
     ST_IO(s, ymif.irq);
+#ifdef NGL_PANDORY
+    ym_sync();
+    ym_acc = ym_clk;
+#endif
     ST_IO(s, ym_acc);
+#ifdef NGL_PANDORY
+    ym_clk = (int)ym_acc;
+#endif
     ST_IO(s, out_acc);
     ST_IO(s, cd_buf);
     ST_IO(s, cd_avail);
@@ -474,6 +609,9 @@ extern "C" void sound_state(ngstate_t *s)
     if (!st_saving(s)) {
         ymfm::ymfm_saved_state ys(ybuf, false);
         ym->save_restore(ys);
+#ifdef NGL_PANDORY
+        ym_frame_begin();
+#endif
         ym_buf.clear();
         ring_r = ring_w;
     }

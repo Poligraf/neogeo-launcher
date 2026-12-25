@@ -148,6 +148,9 @@ public:
 	template<int NumOutputs>
 	void output(ymfm_output<NumOutputs> &output) const;
 
+	// NGL: `count` samples at once, clocked at sample first_tick and every third one after it; true = it ended
+	bool ngl_block(uint32_t count, uint32_t first_tick, int32_t *left, int32_t *right);
+
 private:
 	// internal state
 	uint32_t const m_choffs;              // channel offset
@@ -185,6 +188,9 @@ public:
 	// compute sum of channel outputs
 	template<int NumOutputs>
 	void output(ymfm_output<NumOutputs> &output, uint32_t chanmask);
+
+	// NGL: all channels for `count` samples; returns the mask of those that ended
+	uint32_t ngl_block(uint32_t count, uint32_t first_tick, int32_t *left, int32_t *right);
 
 	// write to the ADPCM-A registers
 	void write(uint32_t regnum, uint8_t data);
@@ -383,6 +389,9 @@ public:
 	// compute sum of channel outputs
 	template<int NumOutputs>
 	void output(ymfm_output<NumOutputs> &output, uint32_t rshift);
+
+	// NGL: clock() and output(1) for `count` samples, with the YM2610's end-of-sample bits (6: last, 7: visible)
+	void ngl_block(uint32_t count, int32_t *left, int32_t *right, uint8_t &eos);
 
 	// read from the ADPCM-B registers
 	uint32_t read(uint32_t regnum) { return m_channel->read(regnum); }

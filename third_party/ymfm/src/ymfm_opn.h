@@ -171,6 +171,21 @@ public:
 	// clock the noise and LFO, if present, returning LFO PM value
 	int32_t clock_noise_and_lfo();
 
+	// NGL: after clock_noise_and_lfo(): clock on for as long as neither value would change; returns the number of
+	// samples with these values, at most limit
+	uint32_t ngl_clock_lfo_while_same(uint32_t limit)
+	{
+		static uint8_t const lfo_max_count[8] = { 109, 78, 72, 68, 63, 45, 9, 6 };
+		uint32_t samples = 1, subcount = uint8_t(m_lfo_counter), max = lfo_max_count[lfo_rate()];
+		if (subcount < max)
+		{
+			uint32_t more = std::min(limit - 1, max - subcount);
+			m_lfo_counter += more;
+			samples += more;
+		}
+		return samples;
+	}
+
 	// reset the LFO
 	void reset_lfo() { m_lfo_counter = 0; }
 
@@ -363,6 +378,11 @@ public:
 
 	// get the current sample index
 	uint32_t sampindex() const { return m_sampindex; }
+
+	// NGL: for ym2610::ngl_advance()
+	ssg_engine::output_data &ngl_last() { return m_last; }
+	int32_t ngl_last_sum() const { return m_last.data[0] + m_last.data[1] + m_last.data[2]; }
+	void ngl_skip(uint32_t numsamples) { m_sampindex += numsamples; }
 
 	// configure the ratio
 	void configure(uint8_t outsamples, uint8_t srcsamples);
@@ -696,6 +716,13 @@ public:
 
 	// generate one sample of sound
 	void generate(output_data *output, uint32_t numsamples = 1);
+
+	// NGL: the same as generate() for numsamples samples, but only the values that change are given: one stereo
+	// FM/ADPCM value for every FM clock (9 samples) and one SSG sum for every SSG clock (2 samples)
+	struct ngl_sink { int16_t *fm; uint32_t nfm; uint16_t *ssg; uint32_t nssg; };
+	uint32_t ngl_sampindex() const { return m_ssg_resampler.sampindex(); }
+	void ngl_last(int32_t &left, int32_t &right, int32_t &ssg) const;
+	void ngl_advance(uint32_t numsamples, ngl_sink &sink);
 
 protected:
 	// internal helpers

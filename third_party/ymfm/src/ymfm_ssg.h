@@ -173,6 +173,10 @@ public:
 	// compute sum of channel outputs
 	void output(output_data &output);
 
+	// NGL: clock() and output() `count` times; sums = the sum of the three outputs after every clock,
+	// last = the outputs after the last one
+	void ngl_block(uint32_t count, uint16_t *sums, output_data &last);
+
 	// read/write to the SSG registers
 	uint8_t read(uint32_t regnum);
 	void write(uint32_t regnum, uint8_t data);

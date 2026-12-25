@@ -276,4 +276,109 @@ void ssg_engine::write(uint32_t regnum, uint8_t data)
 		m_intf.ymfm_external_write(ACCESS_IO, 1, data);
 }
 
+
+
+//-------------------------------------------------
+//  NGL (Neo Geo Launcher): clock() + output()
+//  `count` times, the same results. Without noise
+//  and envelope in what is heard, a channel is
+//  constant between two toggles of its tone.
+//-------------------------------------------------
+
+void ssg_engine::ngl_block(uint32_t count, uint16_t *sums, output_data &last)
+{
+	if (count == 0)
+		return;
+	bool simple = (m_override == nullptr);
+	for (int chan = 0; chan < 3; chan++)
+		if (m_regs.ch_envelope_enable(chan) || (m_regs.ch_amplitude(chan) != 0 && !m_regs.ch_noise_enable_n(chan)))
+			simple = false;
+	if (!simple)
+	{
+		for (uint32_t i = 0; i < count; i++)
+		{
+			clock();
+			output(last);
+			sums[i] = last.data[0] + last.data[1] + last.data[2];
+		}
+		return;
+	}
+
+	std::fill_n(sums, count, 0);
+	for (int chan = 0; chan < 3; chan++)
+	{
+		uint32_t period = std::max<uint32_t>(m_regs.ch_tone_period(chan), 1);
+		uint32_t first = (m_tone_count[chan] + 1 >= period) ? 1 : period - m_tone_count[chan];   // clocks to the next toggle
+		uint32_t state = m_tone_state[chan];
+		uint32_t amplitude = m_regs.ch_amplitude(chan);
+		if (amplitude != 0)
+		{
+			// the level when the tone is on, from output() itself
+			uint32_t save[3] = { m_tone_state[0], m_tone_state[1], m_tone_state[2] };
+			m_tone_state[chan] = 1;
+			uint32_t env = m_envelope_state;
+			output(last);
+			m_envelope_state = env;
+			m_tone_state[chan] = save[chan];
+			uint16_t level = last.data[chan];
+			uint32_t always = m_regs.ch_tone_enable_n(chan);
+			uint32_t pos = 0, next = first - 1, now = state;       // clock number `next` toggles before its output
+			while (pos < count)
+			{
+				uint32_t end = std::min(next, count);
+				if ((now | always) & 1)
+					for (uint32_t i = pos; i < end; i++)
+						sums[i] += level;
+				pos = end;
+				next += period;
+				now ^= 1;
+			}
+		}
+		if (count < first)
+			m_tone_count[chan] += count;
+		else
+		{
+			uint32_t rest = count - first;
+			m_tone_state[chan] = state ^ ((1 + rest / period) & 1);
+			m_tone_count[chan] = rest % period;
+		}
+	}
+
+	// noise
+	uint32_t target = std::max<uint32_t>(2 * m_regs.noise_period(), 2);
+	for (uint32_t left = count; ; )
+	{
+		uint32_t need = (m_noise_count + 1 >= target) ? 1 : target - m_noise_count;
+		if (left < need)
+		{
+			m_noise_count += left;
+			break;
+		}
+		left -= need;
+		m_noise_state ^= (bitfield(m_noise_state, 0) ^ bitfield(m_noise_state, 3)) << 17;
+		m_noise_state >>= 1;
+		m_noise_count = 0;
+	}
+
+	// envelope: output() holds the state at 32 in the hold modes, after every clock
+	uint32_t period = std::max<uint32_t>(m_regs.envelope_period(), 1);
+	uint32_t first = (m_envelope_count + 1 >= period) ? 1 : period - m_envelope_count;
+	uint32_t steps = 0;
+	if (count < first)
+		m_envelope_count += count;
+	else
+	{
+		steps = 1 + (count - first) / period;
+		m_envelope_count = (count - first) % period;
+	}
+	bool hold = (m_regs.envelope_hold() | (m_regs.envelope_continue() ^ 1)) != 0;
+	if (hold && m_envelope_state >= 32)
+		m_envelope_state = 32;
+	else if (hold && 32 - m_envelope_state <= steps)
+		m_envelope_state = 32;
+	else
+		m_envelope_state += steps;
+	output(last);
+}
+
 }

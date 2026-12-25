@@ -30,6 +30,7 @@
 
 #include "ymfm_opn.h"
 #include "ymfm_fm.ipp"
+#include "ngl_block.ipp"
 
 namespace ymfm
 {
@@ -2124,6 +2125,63 @@ void ym2610::generate(output_data *output, uint32_t numsamples)
 
 	// resample the SSG as configured
 	m_ssg_resampler.resample(output - numsamples, numsamples);
+}
+
+
+//-------------------------------------------------
+//  NGL (Neo Geo Launcher): the FM/ADPCM and SSG
+//  parts of the current output sample
+//-------------------------------------------------
+
+void ym2610::ngl_last(int32_t &left, int32_t &right, int32_t &ssg) const
+{
+	left = m_last_fm.data[0];
+	right = m_last_fm.data[1];
+	ssg = m_ssg_resampler.ngl_last_sum();
+}
+
+
+//-------------------------------------------------
+//  NGL: generate() for numsamples samples, giving
+//  each FM and each SSG value only once; for
+//  maximum fidelity (9 and 2 samples a value)
+//-------------------------------------------------
+
+void ym2610::ngl_advance(uint32_t numsamples, ngl_sink &sink)
+{
+	assert(m_fm_samples_per_output == 9);
+	while (numsamples != 0)
+	{
+		uint32_t const index = m_ssg_resampler.sampindex();
+		uint32_t part = std::min<uint32_t>(numsamples, 1024);
+		if (index + part < index)                    // the index wraps: up to there first
+			part = 0 - index;
+		uint32_t const skip_fm = (9 - index % 9) % 9, skip_ssg = index & 1;
+		uint32_t const nfm = (part > skip_fm) ? (part - skip_fm + 8) / 9 : 0;
+		uint32_t const nssg = (part > skip_ssg) ? (part - skip_ssg + 1) / 2 : 0;
+		if (nfm != 0)
+		{
+			int32_t left[128], right[128];
+			std::fill_n(left, nfm, 0);
+			std::fill_n(right, nfm, 0);
+			uint32_t env_counter = m_fm.ngl_block(nfm, m_fm_mask, left, right);
+			m_eos_status |= m_adpcm_a.ngl_block(nfm, 2 - (env_counter & 3), left, right);
+			m_adpcm_b.ngl_block(nfm, left, right, m_eos_status);
+			int16_t *dest = sink.fm + 2 * sink.nfm;
+			for (uint32_t i = 0; i < nfm; i++)
+			{
+				dest[2 * i] = clamp(left[i], -32768, 32767);
+				dest[2 * i + 1] = clamp(right[i], -32768, 32767);
+			}
+			m_last_fm.data[0] = dest[2 * nfm - 2];
+			m_last_fm.data[1] = dest[2 * nfm - 1];
+			sink.nfm += nfm;
+		}
+		m_ssg.ngl_block(nssg, sink.ssg + sink.nssg, m_ssg_resampler.ngl_last());
+		sink.nssg += nssg;
+		m_ssg_resampler.ngl_skip(part);
+		numsamples -= part;
+	}
 }
 
 

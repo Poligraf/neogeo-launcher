@@ -804,4 +804,71 @@ void adpcm_b_engine::write(uint32_t regnum, uint8_t data)
 	m_channel->write(regnum, data);
 }
 
+
+
+//*********************************************************
+//  NGL (Neo Geo Launcher): block versions of clock() + output(), the same results
+//*********************************************************
+
+bool adpcm_a_channel::ngl_block(uint32_t count, uint32_t first_tick, int32_t *left, int32_t *right)
+{
+	if (m_playing == 0 && m_accumulator == 0)
+		return false;
+	bool ended = false;
+	uint32_t pos = 0, tick = first_tick;
+	while (pos < count)
+	{
+		if (pos == tick)
+		{
+			ended |= clock();
+			tick += 3;
+		}
+		uint32_t end = std::min(tick, count);
+		ymfm_output<2> value;
+		output(value.clear());
+		if (value.data[0] != 0)
+			for (uint32_t i = pos; i < end; i++)
+				left[i] += value.data[0];
+		if (value.data[1] != 0)
+			for (uint32_t i = pos; i < end; i++)
+				right[i] += value.data[1];
+		pos = end;
+	}
+	return ended;
+}
+
+uint32_t adpcm_a_engine::ngl_block(uint32_t count, uint32_t first_tick, int32_t *left, int32_t *right)
+{
+	uint32_t result = 0;
+	for (int chnum = 0; chnum < CHANNELS; chnum++)
+		if (m_channel[chnum]->ngl_block(count, first_tick, left, right))
+			result |= 1 << chnum;
+	return result;
+}
+
+void adpcm_b_engine::ngl_block(uint32_t count, int32_t *left, int32_t *right, uint8_t &eos)
+{
+	for (uint32_t i = 0; i < count; i++)
+	{
+		m_channel->clock();
+		uint8_t status = m_channel->status();
+		uint8_t live_eos = ((status & adpcm_b_channel::STATUS_EOS) != 0) ? 0x40 : 0x00;
+		if (((live_eos ^ eos) & 0x40) != 0)
+			eos = (eos & ~0xc0) | live_eos | (live_eos << 1);
+		ymfm_output<2> value;
+		m_channel->output(value.clear(), 1);
+
+		// stopped: nothing changes any more until a register is written
+		if ((status & adpcm_b_channel::STATUS_PLAYING) == 0)
+		{
+			if (value.data[0] != 0 || value.data[1] != 0)
+				for (; i < count; i++)
+					left[i] += value.data[0], right[i] += value.data[1];
+			return;
+		}
+		left[i] += value.data[0];
+		right[i] += value.data[1];
+	}
+}
+
 }
