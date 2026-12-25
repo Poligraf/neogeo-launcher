@@ -50,9 +50,11 @@ static inline void ngp_chord_release(bool one_held, bool two_held, bool *latched
 }
 
 /* ---------- pacing and frame skip ------------------------------------------------------------------
- * Frames are due every `period` ms; the picture is shown with vsync (no tearing). A frame that ends more
- * than half a frame late leaves the next frame's picture undrawn, never two in a row. When the swap itself
+ * Frames are due every `period` ms. A picture is put up at the start of the next frame, with nearly a whole period
+ * until the refresh that shows it, so a frame may end late without losing it, and the next frames catch up. A frame
+ * that ends more than NGP_LATE of a period late leaves the next frame's picture undrawn, never two in a row. When the swap itself
  * had to wait, the display sets the pace and the schedule follows it. */
+#define NGP_LATE 0.7
 typedef struct { double due; bool skip; } ngp_pace_t;
 
 static inline void ngp_pace_start(ngp_pace_t *p, double now) { p->due = now; p->skip = false; }
@@ -65,12 +67,12 @@ static inline double ngp_pace_frame(ngp_pace_t *p, double now, double swap_ms, d
     p->skip = false;
     p->due += period;
     double late = now - p->due;
-    if (late > 100.0) { p->due = now; return 0; }           /* a pause: start over */
+    if (late > period * 3) { p->due = now; return 0; }      /* a pause (a state saved): go on from here, no rush */
     if (!skipped && swap_ms > 2.0 && late > -period * 0.5 && late < period * 0.5) {
         p->due = now;                                       /* the swap waited for the display */
         return 0;
     }
-    if (late > period * 0.5) { p->skip = allow_skip && !skipped; return 0; }
+    if (late > period * NGP_LATE) { p->skip = allow_skip && !skipped; return 0; }
     return late < 0 ? -late : 0;
 }
 

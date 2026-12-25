@@ -36,9 +36,10 @@ void ngp_prof_reset(void)
     t_first = 0;
 }
 
-void ngp_prof_shown(double frame_ms, bool late)
+void ngp_prof_late(void) { late_n++; }
+
+void ngp_prof_length(double frame_ms)
 {
-    late_n += late;
     hitch_n += frame_ms > 34;
     if (frame_ms > longest) longest = frame_ms;
 }

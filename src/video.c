@@ -181,12 +181,16 @@ void video_lspc_write(uint32_t a, uint16_t v)
     }
 }
 
+#ifdef NGL_PANDORY
+int video_lazy;
+static void video_kick(void);
+#endif
 void video_end_frame(void)
 {
 #ifdef NGL_PANDORY
     {   /* the picture of the frame must be finished */
         double t0 = ngp_profiling ? ngp_now_ms() : 0;
-        video_sync();
+        if (video_lazy) video_kick(); else video_sync();
         if (ngp_profiling) ngp_prof_add(NGP_T_VIDEO, ngp_now_ms() - t0);
     }
 #endif
@@ -537,6 +541,9 @@ void video_line_end(int vpos, uint32_t *framebuf)
 #endif
 }
 
+#ifdef NGL_PANDORY
+static RTLS const uint8_t *r_board_fix;
+#endif
 void video_render_line(int vpos, uint32_t *fb)
 {
     const uint16_t *pal = ng->pal[ng->pal_bank];
@@ -568,7 +575,11 @@ void video_render_line(int vpos, uint32_t *fb)
         uint32_t fmask = (ng->sys == SYS_AES && ng->fix_size ? ng->fix_size : 0x20000) - 1;
         /* the LSPC reads the map entry of column col during the line, for the left 4 pixels at line pixel
            9 + 8 col and again for the right 4 at 13 + 8 col (simulation: FIX map latch before each S-ROM fetch) */
+#ifdef NGL_PANDORY
+        const uint8_t *bf = r_board_fix;       /* as it was at this line's end */
+#else
         const uint8_t *bf = hle_board_fix();   /* the BIOS's FIX ROM (its US screen) */
+#endif
         for (int half = 0; half < 320 / 4; half++) {
             int col = half >> 1;
             uint16_t e = vram_at((uint16_t)(0x7000 + col * 32 + row), 9 + 4 * half);
@@ -609,7 +620,7 @@ typedef struct {
     int vpos, skip, sys, pal_bank, seed; uint32_t *fb;
     bool spr_disable, fix_disable, video_enable, shadow; uint8_t anim_counter; uint16_t lspc_mode; uint64_t frame;
     uint32_t lineno; int nwl, npl, nvj, npj;
-    uint8_t *zoomy, *crom, *spr, *fix; uint32_t crom_size, fix_size;
+    uint8_t *zoomy, *crom, *spr, *fix; uint32_t crom_size, fix_size; const uint8_t *board_fix;
     wl_t wl[WLOG_MAX]; pl_t pl[PLOG_MAX];
     uint16_t vja[VJ_MAX], vjv[VJ_MAX], pja[VJ_MAX], pjv[VJ_MAX];
 } vjob_t;
@@ -626,7 +637,7 @@ static void vjob_run(const vjob_t *j)
     vv.spr_disable = j->spr_disable; vv.fix_disable = j->fix_disable; vv.video_enable = j->video_enable;
     vv.shadow = j->shadow; vv.pal_bank = j->pal_bank; vv.anim_counter = j->anim_counter;
     vv.lspc_mode = j->lspc_mode; vv.frame = j->frame;
-    r_wline = j->lineno;
+    r_wline = j->lineno; r_board_fix = j->board_fix;
     r_nwlog = j->nwl; memcpy(r_wlog, j->wl, sizeof(wl_t) * (size_t)j->nwl);
     for (int i = 0; i < r_nwlog; i++) r_wstamp[r_wlog[i].addr] = r_wline;
     r_nplog = j->npl; memcpy(r_plog, j->pl, sizeof(pl_t) * (size_t)j->npl);
@@ -647,7 +658,10 @@ static void vjob_run(const vjob_t *j)
 #include <pthread.h>
 #include <unistd.h>
 #include <sched.h>
-#define VJOBS 48
+/* room for a whole frame and more: a game does its work after the VBlank and then waits, so its lines come in one go,
+   and the 68000 must not have to wait for the drawing (it starts on the next frame meanwhile) */
+#define VJOBS 320
+#define VWAKE 16
 #define NRT 2
 static vjob_t *vjobs;
 static unsigned vhead, vtail[NRT];
@@ -707,6 +721,18 @@ void video_sync(void)
     while (vtail_min() != h) sched_yield();
     if (ngp_profiling) ngp_thr_us[NGP_TH_WRENDER] += (unsigned)((ngp_now_ms() - t0) * 1000.0);
 }
+
+unsigned video_mark(void) { return __atomic_load_n(&vhead, __ATOMIC_RELAXED); }
+bool video_done(unsigned mark) { return !von || (int)(vtail_min() - mark) >= 0; }
+void video_finish(unsigned mark)
+{
+    if (video_done(mark)) return;
+    double t0 = ngp_profiling ? ngp_now_ms() : 0;
+    vwake();
+    while (!video_done(mark)) sched_yield();
+    if (ngp_profiling) ngp_thr_us[NGP_TH_WRENDER] += (unsigned)((ngp_now_ms() - t0) * 1000.0);
+}
+static void video_kick(void) { if (von && __atomic_load_n(&vsleep, __ATOMIC_SEQ_CST)) vwake(); }
 
 static void vstop(void)
 {
@@ -787,7 +813,7 @@ void video_line_end(int vpos, uint32_t *framebuf)
     j->shadow = ng->shadow; j->anim_counter = ng->anim_counter; j->lspc_mode = ng->lspc_mode; j->frame = ng->frame;
     j->zoomy = ng->zoomy; j->crom = ng->crom; j->spr = ng->spr; j->fix = ng->fix;
     j->crom_size = ng->crom_size; j->fix_size = ng->fix_size;
-    j->lineno = wline;
+    j->lineno = wline; j->board_fix = hle_board_fix();
     j->nwl = nwlog; memcpy(j->wl, wlog, sizeof(wl_t) * (size_t)nwlog);
     j->npl = nplog; memcpy(j->pl, plog, sizeof(pl_t) * (size_t)nplog);
     j->nvj = vd_n; j->npj = pd_n;
@@ -796,6 +822,6 @@ void video_line_end(int vpos, uint32_t *framebuf)
     vd_n = pd_n = 0;
     if (!von) { vjob_run(j); return; }
     __atomic_store_n(&vhead, h + 1, __ATOMIC_RELEASE);
-    if (__atomic_load_n(&vsleep, __ATOMIC_SEQ_CST) && h + 1 - vtail_min() >= 6) vwake();
+    if (__atomic_load_n(&vsleep, __ATOMIC_SEQ_CST) && h + 1 - vtail_min() >= VWAKE) vwake();
 }
 #endif

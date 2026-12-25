@@ -151,6 +151,32 @@ int main(void)
         CHECK(bad[1] == 0);
         CHECK(shown_n[1] > 19990);
     }
+    /* a picture goes up at the start of the next frame: frames of 21 and 10 ms in turn, each longer than a refresh every
+       second time, must not lose or repeat one */
+    {
+        const double V = 1000.0 / 59.52;
+        ngp_pace_t p; ngp_pace_start(&p, 0);
+        double t = 0;
+        long last = 0;
+        int bad = 0, skips = 0;
+        for (int f = 0; f < 5000; f++) {
+            long up = (long)((t + 2.5) / V) + 1;             /* the refresh that shows the picture put up now */
+            if (f > 10) bad += up != last + 1;
+            last = up;
+            t += f & 1 ? 21.0 : 10.0;
+            double w = ngp_pace_frame(&p, t, 0, V, true);
+            skips += p.skip;
+            long k = (long)(t / V + 1e-6);
+            bool passed = ngp_pace_refresh(&p, k * V, V);
+            if (w > 0 && !passed) { t = (k + 1) * V; p.due = t; }
+        }
+        /* a pause of 80 ms: no rush to catch up afterwards */
+        p.due = t; t += 80;
+        CHECK(ngp_pace_frame(&p, t, 0, V, true) == 0 && !p.skip);
+        CHECK(ngp_pace_frame(&p, t + 6, 0, V, true) > 10);
+        printf("uneven frames: %d lost or repeated, %d skipped\n", bad, skips);
+        CHECK(!bad && !skips);
+    }
     /* skipping switched off */
     {
         ngp_pace_t p; ngp_pace_start(&p, 0);

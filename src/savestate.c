@@ -89,6 +89,8 @@ static void st_check(ngstate_t *s, uint32_t v)
 static void set_error(const char *msg) { snprintf(s_error, sizeof s_error, "%s", msg); }
 const char *state_error(void) { return s_error; }
 
+void state_picture(uint32_t *framebuffer) { s_framebuf = framebuffer; }
+
 void state_init(uint32_t *framebuf, size_t framebuf_bytes, uint32_t game_id)
 {
     s_framebuf = framebuf;

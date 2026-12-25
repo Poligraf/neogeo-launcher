@@ -24,7 +24,8 @@ bool ngp_vblank_open(double *period_ms);
 bool ngp_vblank_last(double *at_ms);  /* time of the latest refresh, without waiting */
 bool ngp_vblank_wait(double *at_ms);  /* waits for the next one */
 double ngp_vblank_period(void);
-void ngp_prof_shown(double frame_ms, bool late);  /* a frame's length; late = its picture missed its refresh */
+void ngp_prof_length(double frame_ms);
+void ngp_prof_late(void);             /* a picture missed its refresh */
 void ngp_log_key(int scancode, const char *name, bool used);
 
 #ifdef __cplusplus

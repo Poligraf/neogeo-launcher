@@ -143,7 +143,15 @@ void port_log(const char *fmt, ...)
     va_end(ap);
 }
 
+#ifdef NGL_PANDORY
+/* two pictures: one is drawn while the finished one is put on the screen */
+static uint32_t pictures[2][SCREEN_W * SCREEN_H], *framebuf = pictures[0];
+static struct { bool waiting; uint32_t *fb; unsigned mark; } shown;   /* the finished picture, not on the screen yet */
+static void show_picture(bool wait);
+static void next_picture(void) { framebuf = pictures[framebuf == pictures[0]]; state_picture(framebuf); }
+#else
 static uint32_t framebuf[SCREEN_W * SCREEN_H];
+#endif
 
 /* ---------- automation (tests) ------------------------------------------ */
 typedef struct { uint64_t frame; char path[256]; } Shot;
@@ -356,10 +364,31 @@ static void run_line_68k(int line)
     ng->timer_count -= 384;
 }
 
+#ifdef NGL_PANDORY
+static int shown_act;              /* what present_frame() asked for */
+static double shown_by;            /* the refresh the waiting picture is meant for (0: not known) */
+int present_frame(const uint32_t *fb, int w, int h);
+static void show_picture(bool wait)
+{
+    if (!wait && !video_done(shown.mark)) return;
+    video_finish(shown.mark);
+    shown.waiting = false;
+    int skip = ngl_skip_draw;
+    ngl_skip_draw = 0;
+    int act = present_frame(shown.fb, SCREEN_W, SCREEN_H);
+    ngl_skip_draw = skip;
+    if (act) shown_act = act;
+    if (shown_by > 0 && ngp_now_ms() > shown_by) ngp_prof_late();
+}
+#endif
+
 /* ---------- one frame ---------------------------------------------------- */
 static void run_frame(void)
 {
     for (int line = 0; line < LINES_PER_FRAME; line++) {
+#ifdef NGL_PANDORY
+        if (shown.waiting) show_picture(line == LINES_PER_FRAME - 1);
+#endif
         ng->vpos = line;
         if (line == VBLANK_LINE) {
             ng->irq_pending |= 1 << IRQ_VBLANK; /* VBlank: level 1, vector $68 */
@@ -451,7 +480,11 @@ const char *ngl_player_pad_name(int p)
  * 60 HZ:    one emulated frame per vsync of a 60 Hz screen (N per vsync at 120/180/240 Hz; other rates
  *           through an accumulator at 60 Hz). The game runs 0.7 % faster, the sound is resampled to match.
  * Without working vsync (offscreen, some drivers) both fall back to the timer. */
+#ifdef NGL_PANDORY
+static double now_ms(void) { return ngp_now_ms(); }   /* the clock of the display's refresh times (SDL's is another one) */
+#else
 static double now_ms(void) { return (double)SDL_GetPerformanceCounter() * 1000.0 / (double)SDL_GetPerformanceFrequency(); }
+#endif
 
 static void wait_until(double t)
 {
@@ -748,7 +781,7 @@ int main(int argc, char **argv)
         recomp_on_load("PROM", 0, ng->prom, ng->prom_size < 0x100000 ? ng->prom_size : 0x100000);
     hle_boot();
     if (print_dips) { hle_print_dips(); return 0; }
-    state_init(framebuf, sizeof framebuf, cart ? cart_id() : disc_id());
+    state_init(framebuf, SCREEN_W * SCREEN_H * sizeof framebuf[0], cart ? cart_id() : disc_id());
     if (recomp_active()) {
         int rc = m68k_execute(1);     /* Musashi consumes the reset cycles here (no instruction) */
         recomp_sync_from_musashi();
@@ -791,7 +824,21 @@ int main(int argc, char **argv)
 #ifdef NGL_PANDORY
             ngl_skip_draw = getenv("NGL_TEST_SKIP") && (f & 1);
 #endif
-            run_frame();
+            {   /* test: NGL_PICLOG=file writes a hash per picture; NGL_TEST_LAZY=1 draws as the window does, and
+                   looks at each picture only when the next frame has run */
+                static FILE *pl; static int pl_init, lazy; static uint32_t *last; static unsigned mark;
+                if (!pl_init) {
+                    pl_init = 1; const char *e = getenv("NGL_PICLOG"); if (e) pl = fopen(e, "w");
+                    lazy = video_lazy = getenv("NGL_TEST_LAZY") != NULL;
+                }
+                if (lazy && !ngl_skip_draw) next_picture();
+                run_frame();
+                if (lazy) video_finish(mark);
+                if (pl && (!lazy || last)) fprintf(pl, "%08x\n", recomp_hash((uint8_t *)(lazy ? last : framebuf), sizeof pictures[0]));
+                last = framebuf; mark = video_mark();
+                if (lazy && f == headless - 1) { video_sync(); if (pl) fprintf(pl, "%08x\n", recomp_hash((uint8_t *)last, sizeof pictures[0])); }
+                if (pl && f == headless - 1) fclose(pl);
+            }
             if (st_save_at >= 0 && (long)ng->frame == st_save_at && !state_save(st_save_path))
                 fprintf(stderr, "state: %s\n", state_error());
             {   /* diagnostics: NGL_HASHLOG=file writes one RAM/VRAM hash per frame */
@@ -881,6 +928,8 @@ int main(int argc, char **argv)
     ngp_pace_start(&pace, now_ms());
     int loud = 0, made = 0, sound_frames = 0;
     { extern int sound_async; sound_async = 1; }
+    video_lazy = 1;
+    bool drawn = true;                        /* the latest frame has a picture */
 #endif
 
     SDL_GameController **pad = s_pad;
@@ -1044,9 +1093,33 @@ int main(int argc, char **argv)
 
 #ifdef NGL_PANDORY
         run_hz = vb ? 1000.0 / ngp_vblank_period() : 60.0; emulate = true; timer = true;
-        ngl_skip_draw = pace.skip && !present_menu_active();
-        bool ran = !present_menu_active();
         double t_frame = now_ms();
+        /* the frame before: its picture goes up now if it is finished, else from inside run_frame() as soon as it is */
+        shown.waiting = drawn;
+        shown.fb = framebuf;
+        shown.mark = video_mark();
+        shown_by = vb && !fast ? pace.due + 1000.0 / run_hz : 0;
+        if (present_menu_active() || state_action || fast) { shown.waiting = true; show_picture(true); }
+        else if (shown.waiting) show_picture(false);
+        int act = shown_act;
+        shown_act = 0;
+        if (act == 3 || act == 4) state_action = act;
+        if (state_action) {
+            const char *path = state_slot_path(present_state_slot());
+            bool ok = state_action == 3 ? state_save(path) : state_load(path);
+            if (ok && state_action == 4 && adev) SDL_ClearQueuedAudio(adev);   /* no sound from before the load */
+            char msg[200];
+            snprintf(msg, sizeof msg, "%s FAILED: %s", state_action == 3 ? "SAVE" : "LOAD", state_error());
+            present_state_done(state_action, ok, msg);
+            (void)next;
+        }
+        if (act == 1) running = false;
+        if (act == 5) { running = false; quit_all = true; }   /* QUIT LAUNCHER: the library closes as well */
+        if (act == 2) { running = false; restart = true; }
+
+        bool ran = !present_menu_active();
+        ngl_skip_draw = pace.skip && ran;
+        if (ran) { drawn = !ngl_skip_draw; if (drawn) next_picture(); }
 #endif
         if (!present_menu_active() && emulate) { /* the menu pauses the game */
             run_frame();
@@ -1077,6 +1150,7 @@ int main(int argc, char **argv)
             }
         }
 
+#ifndef NGL_PANDORY
         int act = present_frame(framebuf, SCREEN_W, SCREEN_H);
         if (act == 3 || act == 4) state_action = act;
         if (state_action) {
@@ -1092,6 +1166,7 @@ int main(int argc, char **argv)
         if (act == 5) { running = false; quit_all = true; }   /* QUIT LAUNCHER: the library closes as well */
         if (act == 2) { running = false; restart = true; }
 
+#endif
         {   /* diagnostics: NGL_PACE_LOG=1 prints rates every 5 s */
             static int on = -1; static double t0; static unsigned loops, frames;
             if (on < 0) { on = getenv("NGL_PACE_LOG") != NULL; t0 = now_ms(); }
@@ -1109,11 +1184,11 @@ int main(int argc, char **argv)
 #ifdef NGL_PANDORY
         (void)timer; (void)next;
         if (ran) {
-            /* with the refresh known, `due` is the refresh this frame's picture goes up at */
+            /* with the refresh known, `due` is the refresh the next frame starts at */
             double now = now_ms(), at;
-            double wait = ngp_pace_frame(&pace, now, vb ? 0 : present_last_swap_ms(), 1000.0 / run_hz, frameskip);
+            double wait = ngp_pace_frame(&pace, now, 0, 1000.0 / run_hz, frameskip);
             if (fast) { ngp_pace_start(&pace, now); wait = 0; }
-            ngp_prof_shown(now - t_frame, vb && !fast && wait <= 0 && !ngl_skip_draw);
+            ngp_prof_length(now - t_frame);
             if (vb && !fast) {
                 if ((vb = ngp_vblank_last(&at))) {
                     bool passed = ngp_pace_refresh(&pace, at, 1000.0 / run_hz);

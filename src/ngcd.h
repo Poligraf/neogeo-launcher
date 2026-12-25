@@ -162,6 +162,10 @@ void video_lspc_write(uint32_t a, uint16_t v);
 void video_end_frame(void);
 #ifdef NGL_PANDORY
 void video_sync(void);                     /* wait for the render thread */
+extern int video_lazy;                     /* video_end_frame does not wait for the picture (the window) */
+unsigned video_mark(void);                 /* the lines handed out so far ... */
+bool video_done(unsigned mark);            /* ... are they drawn? */
+void video_finish(unsigned mark);          /* wait for them */
 void video_resync(void);                   /* VRAM/palette replaced as a whole (state load) */
 #endif
 uint32_t video_color(uint16_t c);

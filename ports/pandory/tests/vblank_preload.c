@@ -1,4 +1,4 @@
-/* Test aid (LD_PRELOAD, 32-bit ARM under qemu): a display that refreshes at 59.94 Hz behind /dev/dri/card0, for
+/* Test aid (LD_PRELOAD, ARM under qemu, or a PC build): a display that refreshes at 59.94 Hz behind /dev/dri/card0, for
  * vblank.c. VBL_FAIL=n: the n-th wait fails. Not part of the program. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -36,6 +36,6 @@ int ioctl(int fd, unsigned long req, ...)
     double now = t.tv_sec * 1e3 + t.tv_nsec / 1e6, V = 1000 / 59.94;
     double k = floor(now / V) + v[1], at = k * V;
     if (at > now) { t.tv_sec = 0; t.tv_nsec = (long)((at - now) * 1e6); nanosleep(&t, NULL); }
-    v[1] = (unsigned)k; ((long *)p)[2] = (long)(at / 1000); ((long *)p)[3] = (long)(fmod(at, 1000) * 1000);
+    v[1] = (unsigned)k; ((long *)(v + 2))[0] = (long)(at / 1000); ((long *)(v + 2))[1] = (long)(fmod(at, 1000) * 1000);
     return 0;
 }

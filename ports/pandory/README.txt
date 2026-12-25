@@ -1,10 +1,9 @@
 NEO GEO LAUNCHER 0.16 for Pandory DX   (test build)
 Upstream: neogeo-launcher (MIT), a Neo Geo CD and AES/MVS recompiler and player.
 
-Runs on the device. This build shows each picture in step with the screen (before, some
-were lost although the game ran at full speed) and no longer works through the time a
-game spends waiting; neither is confirmed on the device yet. Games you have
-already translated (NATIVE) keep working, nothing has to be translated again.
+Runs on the device, in step with the screen (confirmed). This build draws a picture
+while the game already works on the next one, so a frame that takes a little longer no
+longer costs a picture; how much that helps on the device is not confirmed yet.
 
 WHAT YOU ADD
   Your own games in  <card>/pandory/neogeo-launcher/roms/

@@ -39,6 +39,7 @@ void cart_prot_state(ngstate_t *s);
 void main_state(ngstate_t *s);
 
 /* front end */
+void state_picture(uint32_t *framebuffer);   /* the buffer with the latest picture */
 void state_init(uint32_t *framebuf, size_t framebuf_bytes, uint32_t game_id);
 const char *state_slot_path(int slot);    /* slot 1..STATE_SLOTS */
 bool state_save(const char *path);
