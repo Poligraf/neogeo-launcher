@@ -380,13 +380,13 @@ static void run_frame(void)
             recomp_set_reset_deficit(rc);
         }
 #ifdef NGL_PANDORY
-        if (ngp_profiling) {
+        if (ngp_profiling && (line & 7) == 4) {   /* one line in 8 is timed: the clock is a system call here */
             double t0 = ngp_now_ms();
             sound_run_line();
             double t1 = ngp_now_ms();
             video_line_end(line, framebuf);
-            ngp_prof_add(NGP_T_SOUND, t1 - t0);
-            ngp_prof_add(NGP_T_VIDEO, ngp_now_ms() - t1);
+            ngp_prof_add(NGP_T_SOUND, 8 * (t1 - t0));
+            ngp_prof_add(NGP_T_VIDEO, 8 * (ngp_now_ms() - t1));
             continue;
         }
 #endif
@@ -878,6 +878,7 @@ int main(int argc, char **argv)
     ngp_pace_t pace;
     ngp_pace_start(&pace, now_ms());
     int loud = 0, made = 0, sound_frames = 0;
+    { extern int sound_async; sound_async = 1; }
 #endif
 
     SDL_GameController **pad = s_pad;

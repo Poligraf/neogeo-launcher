@@ -106,7 +106,12 @@ static inline void ym_sample(uint32_t k, int32_t *l, int32_t *r)
 #endif
 static std::vector<int32_t> ym_buf;   /* stereo pairs (L,R) of this frame */
 static std::vector<int16_t> out_ring; /* finished 44.1 kHz samples */
+#ifdef NGL_PANDORY
+static std::atomic<size_t> ring_r, ring_w;   /* the sound thread writes, the program reads */
+extern "C" { int sound_async; }              /* the window: a frame's sound is played when it is ready, without waiting */
+#else
 static size_t ring_r, ring_w;
+#endif
 static int16_t cd_buf[588 * 2 * 8];
 static int cd_avail, cd_idx;
 static double out_acc;                /* fraction of 44.1 kHz output samples */
@@ -124,6 +129,7 @@ extern "C" void sound_init(void)
     out_ring.assign(OUT_RATE, 0);
     pins = z80_init(&z80);
 #ifdef NGL_PANDORY
+    if (getenv("NGL_SOUND_ASYNC")) sound_async = 1;      /* tests: as in the window */
     if (ym_div != YM_DIV) { fprintf(stderr, "sound: unexpected YM2610 rate\n"); abort(); }
     ym_frame_begin();
     if (!w_on) w_start();
@@ -353,7 +359,8 @@ static void run_line_impl(const cmdent_t *cq, int ncq, bool zreset, int total = 
 /* Sound thread (cartridge systems): the Z80 and the YM2610 run on a second core, one job per raster line, in
    order and with the same inputs as in the serial code, so the result is the same. The 68000 side waits for it
    only where it can see the result: reading the reply port, the end of the frame, state save/load. */
-enum { J_LINE, J_RESET, J_CMD };
+enum { J_LINE, J_RESET, J_CMD, J_FRAME };
+static void end_frame_impl(void);
 typedef struct { uint8_t type, n, zres, cmd; cmdent_t q[16]; } job_t;
 #define JOBS 1024
 static job_t jobs[JOBS];
@@ -368,7 +375,8 @@ static void do_job(const job_t &j)
     else if (j.type == J_RESET) {
         ng->z80_bank[0] = 0x1E; ng->z80_bank[1] = 0x0E; ng->z80_bank[2] = 0x06; ng->z80_bank[3] = 0x02;
         pins = z80_reset(&z80); nmi_pending = false; nmi_enabled = false; ng->sound_reply = 0;
-    } else { ng->sound_cmd = j.cmd; snd_stat_cmd++; nmi_pending = true; }
+    } else if (j.type == J_FRAME) end_frame_impl();
+    else { ng->sound_cmd = j.cmd; snd_stat_cmd++; nmi_pending = true; }
 }
 
 static void worker(void)
@@ -390,10 +398,13 @@ static void worker(void)
                 if (j.type != J_LINE || j.n || j.zres) break;
                 k++;
             }
-            double t0 = ngp_profiling ? ngp_now_ms() : 0;
+            /* the clock is a system call here: one stretch in 8 is timed */
+            static unsigned nth; int weight = jobs[t % JOBS].type == J_FRAME ? 1 : (nth++ & 7) ? 0 : 8;
+            if (!ngp_profiling) weight = 0;
+            double t0 = weight ? ngp_now_ms() : 0;
             if (k > 1) run_line_impl(NULL, 0, false, (int)k * Z80_CYC_PER_LINE);
             else { k = 1; do_job(jobs[t % JOBS]); }
-            if (ngp_profiling) ngp_thr_us[NGP_TH_SOUND] += (unsigned)((ngp_now_ms() - t0) * 1000.0);
+            if (weight) ngp_thr_us[NGP_TH_SOUND] += (unsigned)((ngp_now_ms() - t0) * 1000.0 * weight);
             j_tail.store(t + k, std::memory_order_release);
             continue;
         }
@@ -506,9 +517,8 @@ static void cdda_next(int32_t *l, int32_t *r)
 static inline int16_t clamp16(int32_t v) { return (int16_t)(v < -32768 ? -32768 : v > 32767 ? 32767 : v); }
 
 /* At the end of the frame: resample the YM buffer to 44.1 kHz and mix with CD-DA. */
-extern "C" void sound_end_frame(void)
+static void end_frame_impl(void)
 {
-    sound_sync();
     out_acc += (double)OUT_RATE * LINES_PER_FRAME * Z80_CYC_PER_LINE / Z80_CLOCK;
     int n = (int)out_acc;
     out_acc -= n;
@@ -518,6 +528,7 @@ extern "C" void sound_end_frame(void)
 #else
     size_t in_n = ym_buf.size() / 2;
 #endif
+    size_t wpos = ring_w, rpos = ring_r;
     for (int i = 0; i < n; i++) {
         int32_t yl = 0, yr = 0;
         if (in_n) {
@@ -532,27 +543,44 @@ extern "C" void sound_end_frame(void)
         }
         int32_t cl, cr;
         cdda_next(&cl, &cr);
-        size_t next = (ring_w + 2) % out_ring.size();
-        if (next == ring_r) break; /* buffer full */
-        out_ring[ring_w] = clamp16(yl + (cl * 3) / 4);
-        out_ring[ring_w + 1] = clamp16(yr + (cr * 3) / 4);
-        ring_w = next;
+        size_t next = (wpos + 2) % out_ring.size();
+        if (next == rpos) break; /* buffer full */
+        out_ring[wpos] = clamp16(yl + (cl * 3) / 4);
+        out_ring[wpos + 1] = clamp16(yr + (cr * 3) / 4);
+        wpos = next;
     }
+    ring_w = wpos;
 #ifdef NGL_PANDORY
     ym_frame_begin();
 #endif
     ym_buf.clear();
 }
 
+extern "C" void sound_end_frame(void)
+{
+#ifdef NGL_PANDORY
+    if (w_on && ng->sys == SYS_AES) {      /* the sound thread does it, after the frame's last line */
+        w_job(J_FRAME, 0);
+        w_wake();
+        if (!sound_async) sound_sync();
+        return;
+    }
+#endif
+    sound_sync();
+    end_frame_impl();
+}
+
 extern "C" int sound_fetch(int16_t *out, int max_frames)
 {
     int n = 0;
-    while (n < max_frames && ring_r != ring_w) {
-        out[n * 2] = out_ring[ring_r];
-        out[n * 2 + 1] = out_ring[ring_r + 1];
-        ring_r = (ring_r + 2) % out_ring.size();
+    size_t r = ring_r, w = ring_w;
+    while (n < max_frames && r != w) {
+        out[n * 2] = out_ring[r];
+        out[n * 2 + 1] = out_ring[r + 1];
+        r = (r + 2) % out_ring.size();
         n++;
     }
+    ring_r = r;
     return n;
 }
 
@@ -613,6 +641,6 @@ extern "C" void sound_state(ngstate_t *s)
         ym_frame_begin();
 #endif
         ym_buf.clear();
-        ring_r = ring_w;
+        { size_t w = ring_w; ring_r = w; }
     }
 }

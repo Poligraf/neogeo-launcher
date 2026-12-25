@@ -676,10 +676,11 @@ static void *vworker(void *arg)
     for (;;) {
         unsigned t = __atomic_load_n(&vtail[me], __ATOMIC_RELAXED);
         if (t != __atomic_load_n(&vhead, __ATOMIC_ACQUIRE)) {
-            if (ngp_profiling) {
+            static __thread unsigned nth;
+            if (ngp_profiling && (nth++ & 7) == 4) {   /* one line in 8 is timed */
                 double t0 = ngp_now_ms();
                 vjob_run(&vjobs[t % VJOBS]);
-                __atomic_fetch_add(&ngp_thr_us[NGP_TH_RENDER], (unsigned)((ngp_now_ms() - t0) * 1000.0), __ATOMIC_RELAXED);
+                __atomic_fetch_add(&ngp_thr_us[NGP_TH_RENDER], (unsigned)((ngp_now_ms() - t0) * 8000.0), __ATOMIC_RELAXED);
             } else vjob_run(&vjobs[t % VJOBS]);
             __atomic_store_n(&vtail[me], t + 1, __ATOMIC_RELEASE);
             continue;
