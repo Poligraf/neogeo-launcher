@@ -56,9 +56,9 @@ void ngp_prof_frame(bool skipped)
     static unsigned prev[NGP_TH_COUNT];
     unsigned th[NGP_TH_COUNT];
     for (int i = 0; i < NGP_TH_COUNT; i++) { unsigned v = ngp_thr_us[i]; th[i] = v - prev[i]; prev[i] = v; }
-    fprintf(stderr, "threads: sound busy %.1f render busy %.1f | 68000 side waits for sound %.1f for render %.1f ms a frame\n",
+    fprintf(stderr, "threads: sound busy %.1f render busy %.1f | 68000 side waits for sound %.1f (%.1f times) for render %.1f ms a frame\n",
             th[NGP_TH_SOUND] / 1000.0 / frames, th[NGP_TH_RENDER] / 1000.0 / frames,
-            th[NGP_TH_WSOUND] / 1000.0 / frames, th[NGP_TH_WRENDER] / 1000.0 / frames);
+            th[NGP_TH_WSOUND] / 1000.0 / frames, (double)th[NGP_TH_NSOUND] / frames, th[NGP_TH_WRENDER] / 1000.0 / frames);
     double cpu = sum[NGP_T_FRAME] - sum[NGP_T_VIDEO] - sum[NGP_T_SOUND];
     fprintf(stderr, "profile: %.1f fps | cpu %.1f video %.1f sound %.1f | picture %.1f present %.1f | wait %.1f ms a frame"
                     " | %d of %d pictures skipped | rss %ld kB\n",

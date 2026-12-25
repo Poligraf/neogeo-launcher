@@ -31,12 +31,19 @@ Copy `card_files/pandory` onto the card. To add what the cabinet met during play
 | ID check of new games | one at a time, paused while a game runs |
 | Keys, defaults | cabinet layout; fullscreen, 4:3, smooth, volume 10 % |
 | Start | held back 100 ms for the 1+2 menu chord, then coin, then Start |
+| Sound chip | made in blocks between register writes, and only the values that change (`ngl_block.ipp`) |
+| Sound CPU | whole instructions while nothing can interrupt them (`z80_fast.h`; `z80_fast.inc` is generated from the core by `gen_z80_fast.py`; `NGL_Z80_FAST=0` turns it off) |
+| Frame end | the sound thread mixes; the game does not wait for it (up to one frame later) |
 | Too slow | at most every other picture is not drawn (`NGL_FRAMESKIP=0` turns that off) |
 | Language | C++14 for GCC 6.3 (`compat.h`; one `constexpr` removed in ymfm) |
 
 ## Checks
 
 - `tests/cabinet_test.c` (`gcc -Wall -I.. cabinet_test.c`): Start filter, chord, frame pacing.
+- `tests/sound_test.sh [toolchain checkout]`: the two sound fast paths against the original code, on the PC and as
+  ARM code under qemu, and eight broken copies that must be caught. About 30 seconds.
+- Whole games, with `--headless`, `NGL_HASHLOG` and `--wav`: seven cartridge games over 4000 frames each on a PC
+  and three over 900 as ARM code give the same sound, memory and last picture as before the sound work.
 - `tests/testcart/make.py <dir>`: builds a test cartridge from our own 68000 and Z80 code. Run it on a PC
   build and on the ARM build with `--headless 900`, `NGL_HASHLOG=file` and `--wav file`; the files must be equal.
 - `tests/keys_preload.c`: presses cabinet keys in the running program (under qemu).

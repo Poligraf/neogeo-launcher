@@ -447,6 +447,7 @@ extern "C" void sound_sync(void)
     double t0 = ngp_profiling ? ngp_now_ms() : 0;
     w_wake();
     while (j_tail.load(std::memory_order_acquire) != h) sched_yield();
+    if (ngp_profiling) ngp_thr_us[NGP_TH_NSOUND]++;
     if (ngp_profiling) ngp_thr_us[NGP_TH_WSOUND] += (unsigned)((ngp_now_ms() - t0) * 1000.0);
 }
 

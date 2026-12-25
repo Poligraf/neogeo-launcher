@@ -1,7 +1,9 @@
 NEO GEO LAUNCHER 0.16 for Pandory DX   (test build)
 Upstream: neogeo-launcher (MIT), a Neo Geo CD and AES/MVS recompiler and player.
 
-NOT YET TESTED ON A PANDORY. Speed is unknown.
+Runs on the device. This build makes the sound with far less work, which was what
+slowed heavy scenes down; its speed on the device is not measured yet. Games you have
+already translated (NATIVE) keep working, nothing has to be translated again.
 
 WHAT YOU ADD
   Your own games in  <card>/pandory/neogeo-launcher/roms/
@@ -54,6 +56,7 @@ FILES IT MAKES (in this folder)
 SWITCHES (in roms_pandory/scripts/neogeo-launcher.sh)
   NGL_PROFILE=1      frame timing in the log (on in this test build)
   NGL_FRAMESKIP=0    draw every frame (the default may skip every other one if too slow)
+  NGL_Z80_FAST=0     the sound CPU clock by clock, as before (slow; to compare)
   NGL_NO_CRASH_NOTE=1  no crash report in the log
 
 Licences: LICENSE and licenses/. Built with Linaro GCC 6.3.1 against SDL 2.0.7.
